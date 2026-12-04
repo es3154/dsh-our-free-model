@@ -52,6 +52,46 @@ const STYLE_FOR_WIRE = { chat: 'chat', responses: 'flat', messages: 'claude' }
  */
 const mergedRotation = new Map()
 
+/**
+ * 合并渠道「连续失败」计数：`<合并行 id>::<渠道 id>` -> 连续失败次数。
+ *
+ * 为什么禁期表不够（2026-12-04 用户「加一个连续失败降权」）：`chainCooldown`
+ * 只记**带冷却时长**的失败。规则表对请求级 4xx 有意判零（`cooldownMs === 0`
+ * 时连条目都不写），而登录态过期、refresh token 失效这类失败在不同渠道分类
+ * 器里恰恰常常判成「不冷却，换一家就好」—— 于是这些渠道每一回合都被排在队首
+ * 试一次、失败、再换人，用户看到的就是每轮先白等十几秒。禁期表解决不了它，
+ * 只有「这一家已经连续栽了 N 次」这种跨回合的统计能解决。
+ *
+ * 与禁期表的分工：禁期是「多久之后再来」（按上游给的时长），这里是「先别来」
+ * （按自己的观察）。两者都只影响**排序**，从不剔除成员。
+ */
+const laneStreak = new Map()
+
+/** 连续失败到第几次开始沉底。一次失败可能只是网络抖，两次就值得先让别人上。 */
+const STREAK_DEMOTE_AT = 2
+
+/**
+ * 连续失败到第几次一律沉到冷却之后（连换人都不再优先考虑它）。
+ * 到这一步基本可以断定是账号态问题（登录过期、令牌失效），等用户重登。
+ */
+const STREAK_BURY_AT = 4
+
+/**
+ * 这一轮请求里有没有图片（供 `runMerged` 把纯文本成员压到队尾）。
+ *
+ * 只看 `messages[].content` 的 block 数组：宿主把附件展开成 `{ type: 'image' }`
+ * 块，工具回读的图也一样（`messages.js` 的 `toChatMessages` 逐块投影）。
+ * 字符串内容不可能是图，直接跳过。
+ */
+function requestCarriesImage(messages) {
+  for (const message of Array.isArray(messages) ? messages : []) {
+    const content = message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) if (block?.type === 'image') return true
+  }
+  return false
+}
+
 /** 合并行里一个候选渠道对应的目录 id（`channel:<provider>/<model>`）。 */
 function mergedLaneEntryId(lane) {
   return `${CHANNEL_PREFIX}${lane.provider}/${lane.model}`
@@ -166,9 +206,10 @@ export class FreeModelAdapter {
      * 存着 `our-free-model` 的旧会话照样能发消息，只是选择器里不再重复列
      * 一遍用户亲手挑过的模型。
      *
-     * 2026-11-23 决策：改为无条件硬编码收起（hideBaseGroup 配置项已删除）。
-     * 只掐广告——membership 照常，路由注册与分组管理挑选池不受影响。
+     * 只在用户真的建了分组时才收起：没有分组又收起默认路由，等于把选择器
+     * 清空。
      */
+    // LITE: 默认分组（Our Free Model / region-limited）广告收起已硬编码，hideBaseGroup 配置项已删除。
     if (provider === ROUTE_MAIN || provider === ROUTE_REGION) return []
     const groups = Array.isArray(state.settings?.customProviders) ? state.settings.customProviders : []
     /**
@@ -372,8 +413,9 @@ export class FreeModelAdapter {
       }
       if (committed) {
         // 这个成员刚刚答出来了，禁期立刻作废 —— 否则一次误判会让它在队尾
-        // 待满整个冷却时长。
+        // 待满整个冷却时长。连续失败计数同时清零：它证明自己现在是好的。
         this.chainCooldown.delete(candidate.id)
+        this.noteOutcome(`${entry.id}::${candidate.id}`, true)
         /**
          * ⚠️ 记下「本轮实际由谁作答」并**打日志**（2026-11-04 用户反馈
          * 「设了 10 次就换，一直没实现」）。
@@ -493,6 +535,8 @@ export class FreeModelAdapter {
       const suggested = Number(verdict?.cooldownMs)
       if (Number.isFinite(suggested)) {
         // 0 = 规则有意不冷却（请求级/地域类失败），不写条目。
+        // 但**仍然记连续失败** —— 不冷却只说明「换一家立刻能成」，不说明这家
+        // 没问题；登录过期就是这么被判的，而它恰恰每回合都要先失败一次。
         if (suggested <= 0) { this.chainCooldown.delete(id); return }
         const wait = Math.min(suggested, 30 * 60_000)
         this.chainCooldown.set(id, Date.now() + wait)
@@ -502,6 +546,26 @@ export class FreeModelAdapter {
     }
     this.chainCooldown.set(id, Date.now() + 60_000)
     this.pruneCooldowns()
+  }
+
+  /**
+   * 记一次渠道失败/成功，维护连续失败计数（见 `laneStreak` 的说明）。
+   *
+   * 只记次数，不记原因：原因是 `chainCooldown` 和日志的事。计数越界时截断在
+   * `STREAK_BURY_AT`，避免一个永久坏掉的渠道把数字涨到很大还要一直比较。
+   */
+  noteOutcome(key, ok) {
+    if (ok) {
+      if (laneStreak.size > 0) laneStreak.delete(key)
+      return
+    }
+    const next = Math.min((laneStreak.get(key) ?? 0) + 1, STREAK_BURY_AT + 8)
+    laneStreak.set(key, next)
+  }
+
+  /** 某个渠道当前的连续失败次数（排序用）。 */
+  streakOf(key) {
+    return laneStreak.get(key) ?? 0
   }
 
   /** 禁期表的过期清理与容量上限（markFaulty 专用）。 */
@@ -550,6 +614,12 @@ export class FreeModelAdapter {
    */
   async * runMerged(options, entry, snapshot) {
     const lanes = Array.isArray(entry.merged) ? entry.merged : []
+    /**
+     * 本轮请求带不带图。合并行的 vision 是成员**并集**（runtime.js 的说明）——
+     * 声明支持图片不代表每个成员都能收：带图时先把纯文本成员压到队尾，
+     * 否则首选的 codearts / trae 会以 400 拒掉整轮（2026-12-04 报障）。
+     */
+    const wantsImage = requestCarriesImage(options?.messages)
     if (lanes.length === 0) {
       yield { type: 'finish', reason: { kind: 'error', failure: {
         message: `the model "${entry.name}" has no channel available`, code: CODE.server,
@@ -568,7 +638,7 @@ export class FreeModelAdapter {
       )
       return
     }
-    const ordered = this.orderMergedLanes(entry, lanes)
+    const ordered = this.orderMergedLanes(entry, lanes, wantsImage)
     /**
      * 转移循环**自己写**，不借 `runCombo`。
      *
@@ -634,6 +704,7 @@ export class FreeModelAdapter {
         + `${failureMessage ? `: ${failureMessage.slice(0, 300)}` : ''}; trying the next channel`,
       )
       this.markFaulty(laneEntry.id, result.verdict)
+      this.noteOutcome(`${entry.id}::${laneEntry.id}`, false)
       tried.push(`${laneEntry.id} (${reason})`)
     }
     this.deps.recordTurn?.({
@@ -653,8 +724,14 @@ export class FreeModelAdapter {
    * 纯函数式的排序 + 一个模块级游标，和 `combos.js` 的 `rotation` 同款取舍：
    * 游标只在内存里，重启后丢掉的只是一次起始位置。
    */
-  orderMergedLanes(entry, lanes) {
+  orderMergedLanes(entry, lanes, wantsImage = false) {
     const now = Date.now()
+    /**
+     * 带图请求：不支持图片的成员一律压到队尾（`vision` 是本插件目录行的声明）。
+     * 队尾而非剔除 —— 万一图上那几家的账号此刻全废，纯文本渠道仍能答文字部分
+     * （`messages.js` 会按 lane 的模态把图丢掉并记 `image-dropped` 警告）。
+     */
+    const laneVision = lane => this.deps.visionOf?.(lane.provider, lane.model) === true
     const healthOf = lane => {
       const health = entry.laneHealth?.[`${lane.provider}/${lane.model}`]
       return health ?? { freeAccounts: 1, limitedAccounts: 0, resetAtMs: undefined, hasAccount: true }
@@ -665,12 +742,24 @@ export class FreeModelAdapter {
      */
     const healthy = []
     const cooling = []
+    const buried = []
     for (const lane of lanes) {
       const health = healthOf(lane)
+      const streak = this.streakOf(`${entry.id}::${lane.id}`)
+      /**
+       * 连续失败到 `STREAK_BURY_AT` 的渠道：排在冷却之后（最终队尾）。
+       *
+       * 这类失败（登录过期、令牌失效）通常被判成「不冷却」，禁期表里压根没有
+       * 条目，于是每回合都在队首试一遍。把它埋掉之后，只要还有别的成员能答，
+       * 用户就再也不会为它等那十几秒；全坏时它仍在池里，最后一个被试到。
+       */
+      if (streak >= STREAK_BURY_AT) { buried.push(lane); continue }
       const cooling_down = health.freeAccounts === 0
         && typeof health.resetAtMs === 'number' && health.resetAtMs > now
+      // 连续失败但还没到沉底阈值的，按「健康分数」降一档：排在所有从没失败过的
+      // 成员后面，但仍比真·冷却中的靠谱 —— 它只是可能坏了，不是明确不能来。
       if (cooling_down) cooling.push({ lane, resetAtMs: health.resetAtMs })
-      else healthy.push({ lane, weight: health.freeAccounts })
+      else healthy.push({ lane, weight: health.freeAccounts, streak })
     }
     /**
      * 健康档内：先按空闲账号数降序（额度多的一方先上），再按轮转游标把
@@ -680,12 +769,48 @@ export class FreeModelAdapter {
      * 曾经按倍率升序排过一版，用户明确否掉了 —— 他关心的是额度够不够用，
      * 不是这次调用扣多少积分；况且缺倍率的渠道会被迫按 1 倍猜，那个次序
      * 本来就是半猜的。
+     *
+     * 连续失败（2026-12-04「加一个连续失败降权」）**优先于额度**：一个已经连
+     * 栽两回的渠道，哪怕显示还有 3 个空闲账号，也先让别人上 —— 额度是它自己
+     * 报的，失败是我们亲眼看到的。
      */
-    healthy.sort((a, b) => b.weight - a.weight || a.lane.provider.localeCompare(b.lane.provider))
+    healthy.sort((a, b) => a.streak - b.streak || b.weight - a.weight || a.lane.provider.localeCompare(b.lane.provider))
     cooling.sort((a, b) => a.resetAtMs - b.resetAtMs)
+    /**
+     * 带图请求：把看不见图的成员整体挪到「冷却」之后（最终队尾）。在分组内
+     * 保持原有相对次序 —— 这里只否决能力，不重新裁决额度与轮转。
+     */
+    if (wantsImage) {
+      const canSee = healthy.filter(row => laneVision(row.lane))
+      const blind = healthy.filter(row => !laneVision(row.lane))
+      healthy.length = 0
+      healthy.push(...canSee, ...blind)
+    }
     const pool = healthy.map(row => row.lane)
+    const tail = [...cooling.map(row => row.lane), ...buried]
     const sticky = Math.max(1, Math.trunc(Number(entry.stickyTurns) || 1))
     if (pool.length > 1) {
+      /**
+       * 轮转游标**只作用于连续失败次数相同的渠道**（2026-12-04 修正）。
+       *
+       * 早先按整个 `pool` 轮转：一次失败把某渠道排到队尾之后，下一回合轮转
+       * 又把它转回队首 —— 降权被轮转吞掉。现在把 pool 按 `streak` 拆成
+       * 「没失败过的一段」和「失败过的后续段」，游标只在第一段里转：轮流换
+       * 健康渠道的同时，降权渠道始终排在它们之后。
+       */
+      const streak0 = pool.filter(lane => this.streakOf(`${entry.id}::${lane.id}`) === 0)
+      const streaked = pool.filter(lane => this.streakOf(`${entry.id}::${lane.id}`) > 0)
+      if (streak0.length > 0) {
+        const cursor = mergedRotation.get(entry.id) ?? { index: 0, used: 0 }
+        const index = Math.min(Math.max(cursor.index, 0), streak0.length - 1)
+        const rotated = [...streak0.slice(index), ...streak0.slice(0, index)]
+        const used = cursor.used + 1
+        mergedRotation.set(entry.id, used >= sticky
+          ? { index: (index + 1) % streak0.length, used: 0 }
+          : { index, used })
+        return [...rotated, ...streaked, ...tail]
+      }
+      // 全都失败过：轮转整池（别让同一家每次都在最前）。
       const cursor = mergedRotation.get(entry.id) ?? { index: 0, used: 0 }
       const index = Math.min(Math.max(cursor.index, 0), pool.length - 1)
       const rotated = [...pool.slice(index), ...pool.slice(0, index)]
@@ -693,9 +818,9 @@ export class FreeModelAdapter {
       mergedRotation.set(entry.id, used >= sticky
         ? { index: (index + 1) % pool.length, used: 0 }
         : { index, used })
-      return [...rotated, ...cooling.map(row => row.lane)]
+      return [...rotated, ...tail]
     }
-    return [...pool, ...cooling.map(row => row.lane)]
+    return [...pool, ...tail]
   }
 
   /**
