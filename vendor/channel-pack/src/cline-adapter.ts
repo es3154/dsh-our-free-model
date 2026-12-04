@@ -419,13 +419,15 @@ export class ClineAdapter extends LlmAdapter {
    * 之前一定会先走 `ctx.llm.listModels()`（那会 await 加载完成），
    * 故实际使用中不会读到空目录。
    */
-  listAllModels(): readonly { id: string; name: string; isFree: boolean }[] {
+  listAllModels(): readonly { id: string; name: string; isFree: boolean; inputModalities: readonly ('text' | 'image')[] }[] {
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? this.fallbackCatalog()
     if (this.remoteModels === undefined) void this.ensureRemoteModels()
     // ⚠️ 必须带上 `isFree`：Channel Pack 的模型列表要按「计费/来源」分组
     // （订阅 / 免费 / Cloud / 按量计费），而**免费集合是远端动态下发的**
     // （见 `cline-models.ts` 的并集规则）—— 让客户端按前缀猜会漂移。
-    return source.map((model) => ({ id: model.id, name: clineDisplayName(model), isFree: model.isFree }))
+    // ⚠️ 同理必须带上 `inputModalities`：「按模型合并」的名册以本方法为数据源，
+    // 漏了它合并行把渠道模型全判成纯文本，图片在附件准入就被拒（2026-12-04 报障）。
+    return source.map((model) => ({ id: model.id, name: clineDisplayName(model), isFree: model.isFree, inputModalities: this.inputModalitiesFor(model.id) }))
   }
 
   /**

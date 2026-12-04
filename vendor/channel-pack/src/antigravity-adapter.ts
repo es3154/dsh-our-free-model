@@ -485,8 +485,11 @@ export class AntigravityAdapter extends LlmAdapter {
    * 记录的同类缺陷：写成 async 会让 `channel-pack-rpc.ts:2041 [...all]` 与
    * `:2125 all.map` 抛 `TypeError: all is not iterable`）。
    */
-  listAllModels(): readonly { id: string; name: string }[] {
-    return this.currentModels().map((model) => ({ id: model.id, name: model.name }))
+  listAllModels(): readonly { id: string; name: string; inputModalities: readonly ('text' | 'image')[] }[] {
+    // `inputModalities` 随行带出：「按模型合并」的名册（channelPackRoster）以本
+    // 方法为数据源，漏了它合并行把渠道模型全判成纯文本，图片在附件准入就被拒
+    // （2026-12-04 用户报障「多模态模型没开启图片识别」）。
+    return this.currentModels().map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model) }))
   }
 
   /**

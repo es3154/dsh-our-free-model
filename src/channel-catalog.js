@@ -398,6 +398,13 @@ export async function readChannelRosters(llm, packProviders, onError, options = 
             const maxTokens = Number(resolved?.defaultMaxTokens)
             if (Number.isFinite(context) && context > 0) model.contextWindow = Math.trunc(context)
             if (Number.isFinite(maxTokens) && maxTokens > 0) model.maxOutput = Math.trunc(maxTokens)
+            // 模态回填：`resolveModelInfo` 与 `listModels` 同源（适配器自己的
+            // `inputModalitiesFor`）。名册兜底（channelPackRoster）来路若缺该字段
+            // （旧渠道包 / 外部适配器），这里补上 —— 否则合并行的 vision 交集
+            // 恒为 false，图片在附件准入就被拒（2026-12-04 用户报障）。
+            if (model.inputModalities === undefined && Array.isArray(resolved?.inputModalities)) {
+              model.inputModalities = [...resolved.inputModalities]
+            }
           } catch {
             // 单个模型解析失败只影响它自己那一行。
           }

@@ -288,10 +288,14 @@ export class OpencodeAdapter extends LlmAdapter {
    * （2026-10-31 审查 P3）。缓存未热（进程刚启动还没拉过目录）时退回
    * 兜底表：与旧行为一致，可接受 —— 首次拉目录由 `listModels` 触发。
    */
-  listAllModels(): readonly { id: string; name: string; isFree?: boolean }[] {
+  listAllModels(): readonly { id: string; name: string; isFree?: boolean; inputModalities: readonly ('text' | 'image')[] }[] {
     const cached = [...catalogCache.values()].at(-1)
     const source = cached !== undefined ? cached.entries : OPENCODE_FALLBACK_MODELS
-    return source.map((m) => ({ id: m.id, name: m.name, isFree: m.isFree }))
+    // ⚠️ 能力表未热时 `inputModalitiesOf` 保守回退 ['text']（与 listModels 同口径）：
+    // 合并行的名册以本方法为数据源，不带它合并行会把渠道模型全判成纯文本，
+    // 图片在附件准入就被拒（2026-12-04 用户报障「多模态模型没开启图片识别」）。
+    const capabilities = getOpencodeCapabilitiesSync()
+    return source.map((m) => ({ id: m.id, name: m.name, isFree: m.isFree, inputModalities: inputModalitiesOf(capabilities, m.id) }))
   }
 
   /**

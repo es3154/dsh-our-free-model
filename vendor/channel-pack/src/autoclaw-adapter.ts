@@ -323,9 +323,12 @@ export class AutoClawAdapter extends LlmAdapter {
     await this.ensureRemoteModels()
   }
 
-  listAllModels(): readonly { id: string; name: string }[] {
+  listAllModels(): readonly { id: string; name: string; inputModalities: readonly ('text' | 'image')[] }[] {
+    // `inputModalities` 随行带出：「按模型合并」的名册以本方法为数据源，漏了它
+    // 合并行把渠道模型全判成纯文本，图片在附件准入就被拒（2026-12-04 报障）。
+    // 本渠道按 `inputModalities` 硬编码 ['text']（:302/:384），保持同一口径。
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? this.product.fallbackModels
-    return source.map((model) => ({ id: model.id, name: autoClawDisplayName(model) }))
+    return source.map((model) => ({ id: model.id, name: autoClawDisplayName(model), inputModalities: ['text'] as const }))
   }
 
   /**

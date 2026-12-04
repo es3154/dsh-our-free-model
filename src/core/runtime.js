@@ -260,6 +260,14 @@ export function createModelRuntime({
     state,
     resolveImage,
     prepareChannelCall,
+    /**
+     * 某个渠道/模型这一行宣不宣称能看图（供给合并行的带图路由用）。
+     * 读的是同一份 `channelCatalog` —— 名字与 `CHANNEL_PREFIX` 的拼法必须和
+     * `orderMergedLanes` 对齐，否则带图请求会以为全场都不支持。
+     */
+    visionOf: (provider, model) => channelCatalog.find(
+      row => row.id === `${CHANNEL_PREFIX}${provider}/${model}`,
+    )?.vision === true,
     recordUsage: record => {
       if (disposed) return
       recordUsage(stats, record)
@@ -569,11 +577,17 @@ export function createModelRuntime({
       /**
        * 能力取成员的**交集**（与链路同一条理由）：合并行对用户承诺的窗口
        * 必须是每个候选都能兑现的，否则被分到小窗渠道的那一轮会超限。
+       *
+       * ⚠️ **vision 是唯一的例外，取并集**（2026-12-04 用户报障「多模态模型
+       * 没开启图片识别」）：窗口超限是立刻报错，所以必须保守；看不见图的渠道
+       * 收到图只会把它丢掉、按文字作答，代价远小于「一行里有能看图的却整行
+       * 被判瞎」。何况带图请求在 `adapter.js` 的 `orderMergedLanes` 里已被排到
+       * 能看图的成员优先，取并集不会把图喂给瞎的渠道。
        */
       const members = entry.merged
         .map(lane => channelCatalog.find(row => row.id === `${CHANNEL_PREFIX}${lane.provider}/${lane.model}`))
         .filter(row => row !== undefined)
-      const vision = members.length > 0 && members.every(row => row.vision === true)
+      const vision = members.some(row => row.vision === true)
       const contextWindow = members.length > 0
         ? Math.min(...members.map(row => number(row.contextWindow) ?? FALLBACK_CONTEXT_WINDOW))
         : FALLBACK_CONTEXT_WINDOW

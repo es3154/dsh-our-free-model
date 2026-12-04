@@ -79,6 +79,21 @@ export function isNoBenefitChannelError(errorCode: string, message: string): boo
 }
 
 /**
+ * CodeArts 模型是否接受图片输入。
+ *
+ * 上游 builtin 目录**不下发**模态字段（`fetchAvailableModels` 只有 id/name/rate/
+ * 容量），只能按 id 判：VA-Lite 系列（`kimi-k2.6-vl`）与 VL 系（`Qwen3-VL-235B`）
+ * 是视觉模型，其余按纯文本处理。
+ *
+ * ⚠ 这是**合并层 vision 交集的输入**（2026-12-04 用户报障「多模态模型没开启图片
+ * 识别」）：多成员合并行要求每个成员都 true，漏了这一家，`glm-5.3-flash` /
+ * `kimi-k3.1-pro` 这类同时挂在多个渠道上的模型会被整体判成纯文本。
+ */
+export function codeartsSupportsImage(modelId: string): boolean {
+  return /(?:^|[-_/])vl(?:$|[-_/])|qwen3-vl|kimi-k2\.6-vl/i.test(modelId)
+}
+
+/**
  * 编译期兜底目录：**只在「从来没拉到过远端」时使用**（新机器首启、断网）。
  *
  * ## 与远端的关系（用户 2026-10-27 定的规则，2026-10-29 再次确认）
@@ -1132,7 +1147,7 @@ export class CodeArtsAdapter extends LlmAdapter {
    * agent-center（2026-10-29 起），但同样
    * 需要正确的 `name`（否则关闭项显示 `deepseek-v4-flash` 这类裸 id）。
    */
-  listAllModels(): readonly { id: string; name: string }[] {
+  listAllModels(): readonly { id: string; name: string; inputModalities?: readonly ('text' | 'image')[] }[] {
     const source = this.catalogSource()
     // ⚠ 2026-10-29（用户要求）：**不再过滤视觉模型** —— 上游 builtin 下发的
     // 10 条（含 `Qwen3-VL-235B` / `kimi-k2.6-vl`）全部显示；没有倍率的条目
@@ -1143,7 +1158,13 @@ export class CodeArtsAdapter extends LlmAdapter {
       .map((m) => ({
         id: m.id,
         name: m.rate !== undefined && m.rate !== 1 ? `${m.name} · x${m.rate}` : m.name,
+        ...(codeartsSupportsImage(m.id) ? { inputModalities: ['text', 'image'] as const } : {}),
       }))
+  }
+
+  /** 该 CodeArts 模型是否接受图片输入（目录层只读判断，见 `codeartsSupportsImage`）。 */
+  private supportsImage(model: string): boolean {
+    return codeartsSupportsImage(model)
   }
 
   /**
