@@ -13,6 +13,9 @@ import { DEFAULT_LEVEL } from '../effort.js'
 import { fetchKiloListing } from '../kilo.js'
 import { sessionForConversation } from '../upstream.js'
 import { createForwardCompletion, publicModelRows } from './completion.js'
+import { createAssignmentStore, createAllocationScheduler } from './allocation.js'
+import { createLaneStreakStore, laneStreakPath } from './lane-streaks.js'
+import { providersWithoutUsableAccount, readAccountEntries, resolveChannelStatePath } from './account-expiry.js'
 
 const FALLBACK_CATALOG = buildCatalog([
   'mimo-v2.6-flash-free', 'mimo-v2.5-free', 'ling-3.0-flash-fin-free',
@@ -47,10 +50,21 @@ export function createRuntimeStores({ dataDir, logger = console }) {
     channelRows: [],
   })
   if (stats.get().version !== STATS_VERSION) stats.edit(migrateStats)
+  /**
+   * 渠道连续失败计数（2026-12-07）：落盘，热重载不再清零。
+   *
+   * 早先是 `adapter.js` 里的模块级 Map —— 一天重载三次就意味着降权永远攒
+   * 不到触发条件。见 `lane-streaks.js` 的说明。
+   */
+  const laneStreaks = createLaneStreakStore({
+    file: laneStreakPath(dataDir),
+    log: message => logger.warn?.(message),
+  })
   return {
-    settings, stats, availability, catalogStore,
+    settings, stats, availability, catalogStore, laneStreaks,
     dispose() {
       settings.dispose(); stats.dispose(); availability.dispose(); catalogStore.dispose()
+      laneStreaks.dispose()
     },
   }
 }
@@ -63,6 +77,17 @@ export function createModelRuntime({
   settings, stats, availability, catalogStore,
   logger = console,
   attributionUserAgent = 'our-free-model',
+  /**
+   * 插件数据目录（`<home>/our-free-model`）。**只为读**渠道包的
+   * `state.json` 用（到期账号下线，见 `account-expiry.js`）；不传就当没有
+   * 那份文件，一切照旧。
+   */
+  dataDir,
+  /**
+   * 渠道连续失败计数（落盘版，由 `createRuntimeStores` 建好传进来）。
+   * 缺省时适配器退回内存实现 —— 单测与无数据目录的独立包都走那条。
+   */
+  laneStreaks,
   resolveImage,
   onTopology = () => {},
   /**
@@ -256,10 +281,32 @@ export function createModelRuntime({
     }
     : undefined
 
+  const assignments = createAssignmentStore()
+  let allocationScheduler = null
+
   const adapter = new FreeModelAdapter({
     state,
     resolveImage,
     prepareChannelCall,
+    /**
+     * 连续失败计数：落盘实现优先（重载不清零），缺省退回适配器内部的内存版。
+     */
+    laneStreaks,
+    /**
+     * Pre-computed assignment surface. The store is replaced wholesale by the
+     * background scheduler; `promoteAssignment` is the only write the request
+     * path is allowed to make.
+     */
+    getAssignment: (key, variant) => assignments.get(key, variant),
+    promoteAssignment: (key, laneId, _verdict, reason) => {
+      const next = assignments.promote(key, laneId, reason)
+      if (next !== null) {
+        logger.warn?.(`our-free-model: assignment promoted for ${key} — failed ${laneId}; refilling backup`)
+        allocationScheduler?.requestRefill(key)
+      }
+      return next
+    },
+    requestAssignment: (key, reason) => allocationScheduler?.request(reason),
     /**
      * 某个渠道/模型这一行宣不宣称能看图（供给合并行的带图路由用）。
      * 读的是同一份 `channelCatalog` —— 名字与 `CHANNEL_PREFIX` 的拼法必须和
@@ -313,6 +360,16 @@ export function createModelRuntime({
     },
   })
 
+  allocationScheduler = createAllocationScheduler({
+    adapter,
+    store: assignments,
+    getState: state,
+    settings,
+    logger,
+    refreshHealth: refreshAllocationHealth,
+  })
+  allocationScheduler.start()
+
   // 手动强制刷新不能借用一个因限流而跳过探测的普通刷新。
   let catalogRefresh = null
   let catalogRefreshForced = false
@@ -361,6 +418,7 @@ export function createModelRuntime({
     rebuildCatalog()
     if (probe) await refreshAvailability(force)
     emitTopology()
+    allocationScheduler?.request('catalog')
     return catalog
   }
 
@@ -424,17 +482,55 @@ export function createModelRuntime({
     }
   }
 
+  /**
+   * 没有可用账号的渠道（凭据过期且不能自续期）。
+   *
+   * 读渠道包的 `state.json`（只读）。任何异常都收敛成空集 —— 读不到就当作
+   * 「没有这份信息」，宁可多留一条可能失败的渠道，也不能因为一次读盘失败
+   * 把选择器清空。判据本身见 `account-expiry.js`。
+   */
+  function channelProvidersWithoutUsableAccount() {
+    if (typeof dataDir !== 'string' || dataDir === '') return new Set()
+    try {
+      return providersWithoutUsableAccount(readAccountEntries(resolveChannelStatePath(path.dirname(dataDir))))
+    } catch {
+      return new Set()
+    }
+  }
+
   async function refreshChannelCatalog(options = {}) {
     if (disposed) return channelCatalog
     const light = options.light === true
     const cachedRows = reviveChannelCatalog(catalogStore.get().channelRows)
     const rosterFallback = await rosterFallbackMap()
-    const { rows, providers } = await readChannelRosters(llm, packProviders, (provider, error) => {
+    let { rows, providers } = await readChannelRosters(llm, packProviders, (provider, error) => {
       onChannelError?.(provider, error)
       if (provider !== 'listProviders') {
         logger.warn?.(`our-free-model: channel ${provider} model list unavailable (${String(error?.message ?? error)}); skipping this round`)
       }
     }, light ? { light: true, previousRows: channelCatalog, cachedRows, rosterFallback } : { rosterFallback })
+    /**
+     * 账号已死（过期且不能自续期）的渠道：连**渠道行**一起下线，不只是合并组。
+     * 只摘合并组不够 —— 用户仍能直接选中 `loomy/...` 那一行，然后每回合撞同一
+     * 堵墙（12-07 就是这样撞了三次）。渠道管理页仍照常显示这家渠道和账号，
+     * 重新登录后下一次完整扫描会把行带回来。
+     *
+     * ⚠️ **`providers` 绝不能一起过滤**（真实缺陷，2026-12-07 当天发现）：
+     * `providers` 的语义是「本轮确实扫过哪些渠道」，`mergeChannelCatalogRows`
+     * 拿它判断「没扫到的就保留磁盘旧行」。把它一并剔掉，等于告诉合并层
+     * 「这家本轮没扫」—— 于是刚从 `rows` 里摘掉的渠道又被磁盘缓存原样补回，
+     * 日志打了 dropped、选择器里却还在。只过滤 `rows` 即可：`providers` 仍含
+     * 它 ⇒ 旧行作废 ⇒ 真正下线。
+     */
+    const deadProviders = channelProvidersWithoutUsableAccount()
+    if (deadProviders.size > 0 && Array.isArray(rows) && rows.length > 0) {
+      const keptRows = rows.filter(row => !deadProviders.has(row?.provider))
+      if (keptRows.length !== rows.length) {
+        logger.warn?.(`our-free-model: ${[...deadProviders].join(', ')} dropped from the model list — `
+          + 'the credential expired and cannot refresh itself; log in again to bring it back')
+        rows = keptRows
+      }
+    }
     if (disposed) return channelCatalog
     if (light) {
       // light 只刷新启用清单,容量全靠回灌;它会把「本轮没扫到的 provider」的
@@ -452,6 +548,7 @@ export function createModelRuntime({
     channelProviders = providers
     rebuildCatalog()
     emitTopology()
+    allocationScheduler?.request('channels')
     return channelCatalog
   }
 
@@ -547,6 +644,24 @@ export function createModelRuntime({
             + 'turned off in the channel manager; their models are left out of the merged group')
           effectiveRoster = { providers: kept.providers }
         }
+      }
+    }
+    /**
+     * 到期即下线（2026-12-07 用户裁定：「到期禁用啊，不要存侥幸」）。
+     *
+     * 判据与来由全部在 `account-expiry.js`：只有**不能续期**（`refreshable:
+     * false`）且 `expiresAt` 已过的账号算死。留着它，就是把每回合的十几秒押在
+     * 「万一上游还认」上 —— Loomy 过期 20 天仍在候选里，12-07 三次请求全被拒、
+     * 每次空等 14–21 秒。能续期的账号不在此列，它们选号前会刷新并回写。
+     */
+    const deadProviders = channelProvidersWithoutUsableAccount()
+    if (deadProviders.size > 0) {
+      const kept = filterRosterByProvider(effectiveRoster, provider => deadProviders.has(provider))
+      if (kept.providers.length !== effectiveRoster.providers.length) {
+        logger.warn?.(`our-free-model: ${kept.dropped.join(', ')} has no usable account left `
+          + '(credential expired and it cannot refresh itself); its models are left out '
+          + 'of the merged group until you log in again')
+        effectiveRoster = { providers: kept.providers }
       }
     }
     const entries = buildMergedCatalog(effectiveRoster, closedProviders)
@@ -754,9 +869,36 @@ export function createModelRuntime({
     }
   }
 
+  let allocationHealthTask = null
+  /**
+   * Refresh only the account/lane health used by the allocator.
+   *
+   * This is deliberately not a model-list refresh: the scheduler calls it on
+   * its own cadence so the request path never pays for a health scan. If a
+   * catalog refresh is already in flight we wait for it instead of racing two
+   * writers over `mergedCatalog`.
+   */
+  async function refreshAllocationHealth() {
+    if (disposed) return
+    if (allocationHealthTask !== null) return allocationHealthTask
+    allocationHealthTask = (async () => {
+      if (catalogRefresh !== null) {
+        try { await catalogRefresh } catch { /* the catalog keeps its last good rows */ }
+      }
+      if (disposed) return
+      await rebuildMergedCatalog()
+      if (disposed) return
+      rebuildCatalog()
+    })().finally(() => { allocationHealthTask = null })
+    return allocationHealthTask
+  }
+
   return {
     testModel, state, adapter, refreshCatalog, refreshAvailability, watchEgress, fetchListing,
     refreshChannelCatalog,
+    requestAllocation: reason => allocationScheduler?.request(reason ?? 'manual'),
+    allocations: () => assignments.snapshot(),
+    getAssignment: (key, variant) => assignments.get(key, variant),
     get channelProviders() { return channelProviders },
     complete: createForwardCompletion({
       adapter, signal: lifetime.signal,
@@ -784,6 +926,7 @@ export function createModelRuntime({
       if (disposed) return catalog
       rebuildCatalog()
       emitTopology()
+      allocationScheduler?.request('aggregate')
       return catalog
     },
     get catalog() { return catalog },
@@ -793,6 +936,7 @@ export function createModelRuntime({
     dispose() {
       if (disposed) return
       disposed = true
+      allocationScheduler?.stop()
       lifetime.abort()
       clearTimeout(reprobeTimer)
     },

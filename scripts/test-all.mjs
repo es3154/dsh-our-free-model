@@ -87,6 +87,15 @@ const suites = [
   ['adapter-event-loop-guard', 'adapter-event-loop-guard-test.mjs', []],
   ['codearts-context-remote', 'codearts-context-remote-test.mjs', []],
   ['account-rotation', 'account-rotation-test.mjs', []],
+  // 到期账号下线（2026-12-07）：不能续期 + 已过期才算死；能续期的过期只说明
+  // 「该刷新了」，一刀切会删掉 codearts / raccoon / accio-cn 这些能自愈的号。
+  ['account-expiry', 'account-expiry-test.mjs', []],
+  // 到期下线的**缓存回归**（2026-12-07）：摘行时必须保留 providers 名单，
+  // 否则 mergeChannelCatalogRows 把「没扫到」当默认，从磁盘把旧行补回来。
+  ['account-expiry-cache', 'account-expiry-cache-test.mjs', []],
+  // 失败记账（2026-12-07）：不换人的失败也要记；请求级 4xx 只降权不判死；
+  // 主用记过一次失败就让位；计数落盘且带 TTL。
+  ['lane-refusal', 'lane-refusal-test.mjs', []],
   ['anomaly-expiry', 'anomaly-expiry-test.mjs', []],
   ['open-external', 'open-external-test.mjs', []],
   ['forward-boot', 'forward-boot-test.mjs', []],
@@ -140,6 +149,10 @@ const suites = [
   // 「按模型合并」（2026-11-18 用户）：同名模型跨渠道并成一条 + 额度优先的
   // 渠道排序。归一化必须保守（并错会静默给出错误模型），故逐条钉死。
   ['merged-catalog', 'merged-catalog-test.mjs', []],
+  ['allocation', 'allocation-test.mjs', []],
+  ['allocation-cadence', 'allocation-cadence-test.mjs', []],
+  // 每请求耗时四段：resolve/first/body/total 单调、工具回合算成功。
+  ['timing', 'timing-test.mjs', []],
   // 抑制点是否真的接到了注册漏斗上：纯函数测试证明不了「包装器被挂上去」。
   ['merged-advertisement', 'merged-advertisement-test.mjs', []],
   // 「模型分组」（2026-11-18 用户）：自选模型组成新 provider。失败模式是

@@ -29,7 +29,7 @@ import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { externalUrl, openExternal } from './src/open-external.js'
 import { ROUTE_LABELS, ROUTE_MAIN, ROUTE_REGION } from './src/adapter.js'
-import { DATA_DIR_NAME, resolveDshHome, publicModelVisibility, validateModelVisibility, validateProviderGroups, normalizeCustomProviders, isModelHidden } from './src/store.js'
+import { DATA_DIR_NAME, SETTINGS_INITIAL, resolveDshHome, publicModelVisibility, validateModelVisibility, validateProviderGroups, normalizeCustomProviders, isModelHidden } from './src/store.js'
 import { isKiloEntry } from './src/catalog.js'
 import { generateKey, rankLanAddresses, startForwardServer, startLanRelay } from './src/forward.js'
 import { chanGatewayCredential, chanGatewayEnabled, chanGatewayPort, startChanRelay } from './src/chan-relay.js'
@@ -239,6 +239,7 @@ let channelRosterReadAt = 0
 
   const modelRuntime = createModelRuntime({
     ...stores,
+    dataDir,
     logger,
     attributionUserAgent: 'deepseek-harness',
     resolveImage: imageResolver(ctx, logger),
@@ -972,6 +973,8 @@ let channelRosterReadAt = 0
     // 下一次 15 分钟的目录轮询才出现。
     syncAggregateCatalog,
     refreshCatalog, refreshAvailability, syncForward, syncRelay, syncEgress,
+    requestAllocation: reason => modelRuntime.requestAllocation?.(reason),
+    allocations: () => modelRuntime.allocations?.() ?? [],
     onVisibilityChanged: emitTopology,
     // ── fallback chains ─────────────────────────────────────────────────────
     combos: {
@@ -1463,6 +1466,30 @@ function sanitizeSettings(patch, current) {
     next[key] = Number.isFinite(value) && value > 0 ? Math.trunc(value) : (Number(current[key]) || fallback)
   }
   positive('probeIntervalMinutes', 15)
+  /**
+   * 预分配设置：布尔严格校验、周期有上下限。缺键保留当前值，绝不因为一次
+   * 页面保存把之前的开关重置成默认。
+   */
+  if (next.allocation !== undefined) {
+    const raw = next.allocation !== null && typeof next.allocation === 'object' && !Array.isArray(next.allocation)
+      ? next.allocation
+      : {}
+    const defaults = SETTINGS_INITIAL.allocation
+    const cur = current.allocation ?? defaults
+    const allocation = { ...defaults, ...cur }
+    if (raw.enabled !== undefined) allocation.enabled = raw.enabled === true
+    for (const [key, floor] of [['refreshSeconds', 10], ['replanSeconds', 30], ['healthRefreshSeconds', 30]]) {
+      if (raw[key] === undefined) continue
+      const value = Number(raw[key])
+      allocation[key] = Number.isFinite(value) && value > 0
+        ? Math.min(Math.max(Math.trunc(value), floor), 3600)
+        : (cur[key] ?? defaults[key])
+    }
+    for (const key of ['stablePrimary', 'rotateOnRefresh', 'emergencyFallback']) {
+      if (raw[key] !== undefined) allocation[key] = raw[key] === true
+    }
+    next.allocation = allocation
+  }
   // 2026-11-08 终审 A6 清理：feedPollMinutes/updateCheckHours 属已删的公告中心
   // 与自更新器——规整分支删除（残留键不再被读取，见下方 DELETE_STALE_KEYS）。
   positive('defaultMaxTokens', 32768)
@@ -1609,6 +1636,9 @@ export function createApiRoutes(deps) {
       if (method === 'GET' && routePath === '/meta') {
         return send(200, deps.meta())
       }
+      if (method === 'GET' && routePath === '/allocations') {
+        return send(200, { allocations: deps.allocations?.() ?? [] })
+      }
       // ★ 热重载按钮：先回 202 再异步换 fiber（同步会 dispose 本请求的 fiber）。
       if (method === 'POST' && routePath === '/reload') {
         if (typeof deps.hotReload !== 'function') return send(501, { error: 'hot reload unavailable' })
@@ -1631,7 +1661,7 @@ export function createApiRoutes(deps) {
         const visibility = validateModelVisibility(patch)
         const groups = validateProviderGroups(patch)
         const current = deps.settings.get()
-        const next = sanitizeSettings({ ...current, ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'autoReloadWatch']), ...visibility, ...groups }, current)
+        const next = sanitizeSettings({ ...current, ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'autoReloadWatch', 'allocation']), ...visibility, ...groups }, current)
         if (patch.forward !== undefined) {
           const forward = { ...(current.forward ?? {}), ...pick(patch.forward, ['enabled', 'host', 'port']) }
           // The listener spends this machine's lane, and a routable bind address
@@ -1681,6 +1711,7 @@ export function createApiRoutes(deps) {
         deps.settings.update(next)
         deps.settings.flush()
         deps.onSettingsChanged?.()
+        deps.requestAllocation?.('settings')
         if (deps.settings.writeFailed) {
           deps.settings.value = current
           return send(500, { error: 'could not persist settings' })
@@ -1962,6 +1993,7 @@ function publicSettings(settings, forwardInfo, egressInfo) {
     enabled: settings.enabled !== false,
     exposeRegionModels: settings.exposeRegionModels !== false,
     probeIntervalMinutes: settings.probeIntervalMinutes ?? 15,
+    allocation: { ...SETTINGS_INITIAL.allocation, ...(settings.allocation ?? {}) },
     defaultMaxTokens: settings.defaultMaxTokens ?? 32768,
     reloadedAt: settings.reloadedAt ?? 0,
     reloadCount: settings.reloadCount ?? 0,

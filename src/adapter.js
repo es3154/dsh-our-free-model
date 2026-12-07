@@ -30,7 +30,7 @@ import { isComboEntry, comboChain, noteComboServed, comboRotationSlot } from './
 import { isMergedEntry } from './merged-catalog.js'
 import { isChannelEntry, parseChannelModelId, CHANNEL_PREFIX, FALLBACK_CONTEXT_WINDOW } from './channel-catalog.js'
 import { applyTokenSavers, saverConfig } from './token-saver/index.js'
-import { classifyFailure, describeVerdict, shouldAdvance } from './route/classify.js'
+import { FAILURE_KIND, FAILURE_SCOPE, classifyFailure, describeVerdict, shouldAdvance } from './route/classify.js'
 import { FALLBACK_IMAGE_PRICING } from './image-pricing.js'
 
 export const ROUTE_MAIN = 'our-free-model'
@@ -53,7 +53,12 @@ const STYLE_FOR_WIRE = { chat: 'chat', responses: 'flat', messages: 'claude' }
 const mergedRotation = new Map()
 
 /**
- * 合并渠道「连续失败」计数：`<合并行 id>::<渠道 id>` -> 连续失败次数。
+ * 合并渠道「连续失败」计数的**默认**实现（模块级，纯内存）。
+ *
+ * ⚠️ 生产路径不用它：装配层（`src/core/runtime.js`）会注入
+ * `deps.laneStreaks` —— 一份落盘的实现（`src/core/lane-streaks.js`），因为
+ * 模块级 `Map` 在每次热重载时清零，2026-12-07 一天重载三次，降权因此从未
+ * 生效。这里的默认值只为单测与无数据目录的独立包保留，语义与注入版一致。
  *
  * 为什么禁期表不够（2026-12-04 用户「加一个连续失败降权」）：`chainCooldown`
  * 只记**带冷却时长**的失败。规则表对请求级 4xx 有意判零（`cooldownMs === 0`
@@ -65,16 +70,36 @@ const mergedRotation = new Map()
  * 与禁期表的分工：禁期是「多久之后再来」（按上游给的时长），这里是「先别来」
  * （按自己的观察）。两者都只影响**排序**，从不剔除成员。
  */
-const laneStreak = new Map()
+const fallbackLaneStreaks = (() => {
+  const counts = new Map()
+  return {
+    streakOf: key => counts.get(key) ?? 0,
+    note: (key, ok, limit = {}) => {
+      if (ok) { counts.delete(key); return }
+      const cap = Number(limit?.cap)
+      const ceiling = Number.isFinite(cap) && cap > 0 ? Math.min(cap, STREAK_BURY_AT + 8) : STREAK_BURY_AT + 8
+      counts.set(key, Math.min((counts.get(key) ?? 0) + 1, ceiling))
+    },
+  }
+})()
 
-/** 连续失败到第几次开始沉底。一次失败可能只是网络抖，两次就值得先让别人上。 */
-const STREAK_DEMOTE_AT = 2
+/** 连续失败到第几次开始降权。一次失败可能就是这条道有问题，先让别人上。 */
+const STREAK_DEMOTE_AT = 1
 
 /**
  * 连续失败到第几次一律沉到冷却之后（连换人都不再优先考虑它）。
  * 到这一步基本可以断定是账号态问题（登录过期、令牌失效），等用户重登。
  */
 const STREAK_BURY_AT = 4
+
+/**
+ * 「拒绝请求」类失败的计数上限：**降权可以，沉底不行**。
+ *
+ * request 级 4xx 有两种成因，本地判据分不开：请求真坏了（参数错、超窗），
+ * 或只有这家不认这个请求（Loomy 实测形态）。所以只让它降一次权 —— 下一次
+ * 别人先上；但永远不因这一类把它彻底沉底，免得一次坏请求把一条好渠道判死。
+ */
+const REQUEST_REFUSAL_STREAK_CAP = STREAK_BURY_AT - 1
 
 /**
  * 这一轮请求里有没有图片（供 `runMerged` 把纯文本成员压到队尾）。
@@ -363,9 +388,25 @@ export class FreeModelAdapter {
      * 该发请求不给它记名额。
      */
     const isRoundRobin = entry.strategy === 'round-robin'
-    const candidates = isRoundRobin
-      ? comboChain(entry, snapshot.catalog)
-      : this.orderByCooldown(comboChain(entry, snapshot.catalog))
+    const assignment = this.deps.getAssignment?.(entry.id, 'text') ?? null
+    const planned = assignment === null
+      ? null
+      : [assignment.primary, assignment.backup, ...(assignment.alternates ?? [])]
+        .filter(candidate => candidate !== null && candidate !== undefined)
+    const allowEmergency = (settings.allocation?.emergencyFallback) !== false
+    if ((planned === null || planned.length === 0) && !allowEmergency) {
+      rejectedTurn(0)
+      yield { type: 'finish', reason: { kind: 'error', failure: {
+        message: `the chain "${entry.name}" has no prepared channel assignment yet`, code: CODE.server,
+      } } }
+      return
+    }
+    const candidates = planned !== null && planned.length > 0
+      ? planned
+      : (isRoundRobin
+        ? comboChain(entry, snapshot.catalog)
+        : this.orderByCooldown(comboChain(entry, snapshot.catalog)))
+    if (planned === null || planned.length === 0) this.deps.requestAssignment?.(entry.id, 'missing')
     /**
      * 「成员从目录消失」的告警在**目录重建处**（`runtime.js` 的
      * `reportMissingComboMembers`），不在这里：`entry.combo` 是
@@ -442,7 +483,7 @@ export class FreeModelAdapter {
           `our-free-model: chain "${entry.name}" served by ${candidate.id}`
           + ` (candidate ${index + 1}/${candidates.length}`
           + `, strategy ${entry.strategy ?? 'fallback'}`
-          + `${entry.strategy === 'round-robin' ? `, sticky ${entry.stickyLimit ?? 1}` : ''}`
+          + `${entry.strategy === 'round-robin' ? `, channel-sticky ${entry.stickyLimit ?? 1}` : ''}`
           + `${slot === null ? '' : `, slot ${slot}`})`,
         )
         /*
@@ -466,6 +507,8 @@ export class FreeModelAdapter {
         // Not a candidate fault — an abort, or a failure that arrived after the
         // single-model recovery budget was spent. Hand the caller the real
         // ending instead of pretending another model could have saved it.
+        // 账还是要记（同 runMerged 的同名分支，2026-12-07）：不换人不等于没发生。
+        if (options.signal?.aborted !== true) this.noteLaneRefusal(entry.id, candidate.id, result?.verdict)
         for (const chunk of held) yield chunk
         rejectedTurn(index + 1)
         return
@@ -476,6 +519,7 @@ export class FreeModelAdapter {
       const failureMessage = result?.failure?.message ?? result?.error?.message ?? ''
       this.deps.warn?.(`our-free-model: chain "${entry.name}" candidate ${candidate.id} failed — ${reason}${failureMessage ? `: ${failureMessage.slice(0, 300)}` : ''}`)
       this.markFaulty(candidate.id, result.verdict)
+      this.maybePromote(entry.id, candidate.id, result)
       /**
        * ★ 失败的成员（轮询铁律，2026-11-05）：
        *
@@ -549,23 +593,72 @@ export class FreeModelAdapter {
   }
 
   /**
-   * 记一次渠道失败/成功，维护连续失败计数（见 `laneStreak` 的说明）。
+   * 连续失败计数的实现：优先用装配层注入的**落盘版**（`deps.laneStreaks`，
+   * 见 `src/core/lane-streaks.js`），没注入时退回模块级内存版。
+   *
+   * 为什么要注入：模块级 `Map` 每次热重载清零，而 2026-12-07 一天重载了三次
+   * —— 降权永远攒不到触发条件，等于没做。
+   */
+  streaks() {
+    const injected = this.deps.laneStreaks
+    return injected !== undefined && injected !== null && typeof injected.streakOf === 'function'
+      ? injected
+      : fallbackLaneStreaks
+  }
+
+  /**
+   * 记一次渠道失败/成功，维护连续失败计数。
    *
    * 只记次数，不记原因：原因是 `chainCooldown` 和日志的事。计数越界时截断在
-   * `STREAK_BURY_AT`，避免一个永久坏掉的渠道把数字涨到很大还要一直比较。
+   * `STREAK_BURY_AT` 附近，避免一个永久坏掉的渠道把数字涨到很大还要一直比较。
+   *
+   * @param {string} key - `<合并行 id>::<渠道 id>`
+   * @param {boolean} ok
+   * @param {{cap?: number}} [limit] - 见 `REQUEST_REFUSAL_STREAK_CAP`：请求级
+   *   失败用它把计数压在沉底线之下，降权但不判死。
    */
-  noteOutcome(key, ok) {
-    if (ok) {
-      if (laneStreak.size > 0) laneStreak.delete(key)
-      return
-    }
-    const next = Math.min((laneStreak.get(key) ?? 0) + 1, STREAK_BURY_AT + 8)
-    laneStreak.set(key, next)
+  noteOutcome(key, ok, limit = {}) {
+    this.streaks().note(key, ok, limit)
   }
 
   /** 某个渠道当前的连续失败次数（排序用）。 */
   streakOf(key) {
-    return laneStreak.get(key) ?? 0
+    return this.streaks().streakOf(key)
+  }
+
+  /**
+   * 记一次「这条道没成」—— **只在它能说明这条道有问题的时候**（2026-12-07）。
+   *
+   * 这一笔原本只在「允许顺延」的分支里记，于是不进这一步的失败（请求级 4xx、
+   * 地域封锁、提交后失败）全都不计账：连续失败沉底的机制永远没有输入，同一条
+   * 拒答的道每回合都从队首再撞一次 —— 用户看到的就是「明明有五条道，却一直
+   * 撞同一堵墙」。
+   *
+   * 三类例外必须排除，否则会把好渠道判死：
+   * - 用户取消（`aborted`）：是人的决定，不是渠道的错；
+   * - 上下文超窗（`context_window`）：请求本身装不进窗口，换哪家都一样；
+   * - 请求级 4xx 只降权不判死：它可能是请求坏了，也可能是只有这家不认
+   *   （Loomy 实测形态），本地分不开 —— 所以用 `REQUEST_REFUSAL_STREAK_CAP`
+   *   把计数压在沉底线之下，下次让别人先上，但永不因此把它彻底剔除。
+   *
+   * @param {string} entryId - 合并行 / 链路 id
+   * @param {string} laneId - 渠道 id
+   * @param {object|null|undefined} verdict - `classifyFailure` 的结果
+   */
+  noteLaneRefusal(entryId, laneId, verdict) {
+    const key = `${entryId}::${laneId}`
+    if (verdict === null || verdict === undefined) {
+      // 分类缺失（prepare 失败等）：仍记一笔，按普通失败处理。
+      this.noteOutcome(key, false)
+      return
+    }
+    if (verdict.kind === FAILURE_KIND.ABORTED) return
+    if (verdict.kind === FAILURE_KIND.CONTEXT_WINDOW) return
+    if (verdict.scope === FAILURE_SCOPE.REQUEST) {
+      this.noteOutcome(key, false, { cap: REQUEST_REFUSAL_STREAK_CAP })
+      return
+    }
+    this.noteOutcome(key, false)
   }
 
   /** 禁期表的过期清理与容量上限（markFaulty 专用）。 */
@@ -638,7 +731,32 @@ export class FreeModelAdapter {
       )
       return
     }
-    const ordered = this.orderMergedLanes(entry, lanes, wantsImage)
+    /**
+     * Pre-computed assignment first: no sorting, no cursor advance on the
+     * request path. The emergency branch exists only for a cold start or a
+     * model that appeared after the last background pass; it is repaired by
+     * the scheduler immediately afterwards.
+     */
+    const assignment = this.deps.getAssignment?.(entry.id, wantsImage ? 'vision' : 'text') ?? null
+    const planned = assignment === null
+      ? null
+      : [assignment.primary, assignment.backup, ...(assignment.alternates ?? [])]
+        .filter(lane => lane !== null && lane !== undefined)
+    const allowEmergency = (snapshot?.settings?.allocation?.emergencyFallback) !== false
+    if ((planned === null || planned.length === 0) && !allowEmergency) {
+      yield { type: 'finish', reason: { kind: 'error', failure: {
+        message: `the model "${entry.name}" has no prepared channel assignment yet`, code: CODE.server,
+      } } }
+      return
+    }
+    const ordered = planned !== null && planned.length > 0
+      ? planned
+      : this.orderMergedLanes(
+        entry,
+        lanes.map(lane => lane.id === undefined ? { ...lane, id: mergedLaneEntryId(lane) } : lane),
+        wantsImage,
+      )
+    if (planned === null || planned.length === 0) this.deps.requestAssignment?.(entry.id, 'missing')
     /**
      * 转移循环**自己写**，不借 `runCombo`。
      *
@@ -675,10 +793,13 @@ export class FreeModelAdapter {
       if (committed) {
         // 答出来了：这个渠道的禁期立刻作废（同 runCombo 的口径）。
         this.chainCooldown.delete(laneEntry.id)
+        this.noteOutcome(`${entry.id}::${laneEntry.id}`, true)
         this.deps.log?.(
           `our-free-model: model "${entry.name}" served by ${laneEntry.id}`
           + ` (lane ${index + 1}/${ordered.length}`
-          + `, sticky ${entry.stickyTurns ?? 1})`,
+          // 「channel-sticky」只描述**渠道层**的粘性回合数；账号层的轮转次数
+          // 由渠道包内部账本决定（accountStickyLimit），不在这里。
+          + `, channel-sticky ${entry.stickyTurns ?? 1})`,
         )
         this.deps.recordTurn?.({
           at: started, model: entry.id, ok: result?.ok === true,
@@ -687,6 +808,18 @@ export class FreeModelAdapter {
         return
       }
       if (result?.advance !== true) {
+        /**
+         * 即使不换人，也要把这笔账记上（2026-12-07「健康度检查有漏洞」）。
+         *
+         * 这里原本直接 return —— 而 `noteOutcome` / `markFaulty` /
+         * `maybePromote` 全在这个 return 之后。于是一条「每次都被拒」的渠道
+         * 永远攒不出连续失败次数，沉底机制（4 次）也就永远不触发，它每回合
+         * 又从队首开场。用户的原话是「有问题我们不是直接切备选吗？」——
+         * 切不切是这次失败的性质决定的，但**记不记账不该由它决定**。
+         *
+         * 取消（用户按了停止）不记：那不是渠道的错，见 `noteLaneRefusal`。
+         */
+        if (options.signal?.aborted !== true) this.noteLaneRefusal(entry.id, laneEntry.id, result?.verdict)
         // 不是候选的错（用户取消、或提交后已无恢复预算）：把真实结局交出去，
         // 不要假装换一家还能救。同 runCombo 的同名分支。
         for (const chunk of held) yield chunk
@@ -705,6 +838,7 @@ export class FreeModelAdapter {
       )
       this.markFaulty(laneEntry.id, result.verdict)
       this.noteOutcome(`${entry.id}::${laneEntry.id}`, false)
+      this.maybePromote(entry.id, laneEntry.id, result)
       tried.push(`${laneEntry.id} (${reason})`)
     }
     this.deps.recordTurn?.({
@@ -824,6 +958,174 @@ export class FreeModelAdapter {
   }
 
   /**
+   * Is one lane currently worth dialing?
+   *
+   * Unknown health is treated as usable: a lane the catalog has not measured
+   * yet must not be dropped, and a real failure will correct it. This is the
+   * same "unknown = retain" policy the catalog uses for the provider closed
+   * check.
+   */
+  isLaneUsable(entry, lane) {
+    if (lane === null || lane === undefined || typeof lane.id !== 'string') return false
+    const cooldownUntil = this.chainCooldown.get(lane.id)
+    if (typeof cooldownUntil === 'number' && cooldownUntil > Date.now()) return false
+    const health = entry.laneHealth?.[`${lane.provider}/${lane.model}`]
+    if (health !== undefined && health !== null) {
+      if (health.hasAccount === false) return false
+      if (health.freeAccounts === 0
+        && typeof health.resetAtMs === 'number'
+        && health.resetAtMs > Date.now()) return false
+    }
+    if (this.streakOf(`${entry.id}::${lane.id}`) >= STREAK_BURY_AT) return false
+    return true
+  }
+
+  /**
+   * Build one primary/backup pair with the stable-primary rule.
+   *
+   * A healthy existing primary is kept even when another lane advertises more
+   * free accounts: "the car does not change parts while it is racing". Only an
+   * unusable primary is replaced.
+   */
+  stableSlot(entry, ordered, existing, stable = true) {
+    const usable = ordered.filter(lane => this.isLaneUsable(entry, lane))
+    if (usable.length === 0) return null
+    if (!stable) existing = null
+    const byId = new Map(usable.map(lane => [lane.id, lane]))
+    let primary = existing?.primary === undefined || existing?.primary === null
+      ? null
+      : byId.get(existing.primary.id) ?? null
+    if (primary === null) primary = usable[0]
+    /**
+     * ★ 栽过一次就让位给备选（2026-12-07 用户：「有问题不是直接切备选吗？」）。
+     *
+     * 稳定主用的原意是「车在跑就别换零件」，前提是**那个零件还没坏**。
+     * 已经记过一次连续失败的渠道不再是「疑似健康」：`orderMergedLanes` 早就
+     * 把它排在没失败过的道之后，这里若还死守旧主用，排序等于白排 —— 主备表
+     * 存在的意义就是主不行立刻上备，不该等攒够四次才动。
+     *
+     * 只动主用位置，不剔除成员：它仍留在 backup/alternates 里，下一次它的
+     * 失败计数清零（成功一次即清零），就会重新参与竞争。
+     */
+    if (this.streakOf(`${entry.id}::${primary.id}`) >= STREAK_DEMOTE_AT) {
+      const clean = usable.find(lane => lane.id !== primary.id
+        && this.streakOf(`${entry.id}::${lane.id}`) < STREAK_DEMOTE_AT)
+      if (clean !== undefined) primary = clean
+    }
+    let backup = existing?.backup === undefined || existing?.backup === null
+      ? null
+      : byId.get(existing.backup.id) ?? null
+    if (backup === null || backup.id === primary.id) {
+      backup = usable.find(lane => lane.id !== primary.id) ?? null
+    }
+    return {
+      primary,
+      backup,
+      alternates: usable.filter(lane => lane.id !== primary.id && lane.id !== backup?.id),
+    }
+  }
+
+  /**
+   * Round-robin combos deliberately take the planner's order: the cursor is
+   * advanced once per allocation pass, never per model call.
+   */
+  orderedSlot(entry, ordered) {
+    const usable = ordered.filter(lane => this.isLaneUsable(entry, lane))
+    if (usable.length === 0) return null
+    return {
+      primary: usable[0],
+      backup: usable[1] ?? null,
+      alternates: usable.slice(2),
+    }
+  }
+
+  /** Build the text and vision assignments for one merged row. */
+  mergedAssignment(entry, settings = {}) {
+    const lanes = (Array.isArray(entry.merged) ? entry.merged : [])
+      .map(lane => lane.id === undefined ? { ...lane, id: mergedLaneEntryId(lane) } : lane)
+    if (lanes.length === 0) return null
+    // One ranking pass per allocation round, not one per request.
+    const base = this.orderMergedLanes(entry, lanes, false)
+    const allocation = settings.allocation ?? {}
+    const stable = allocation.stablePrimary !== false && allocation.rotateOnRefresh !== true
+    const text = this.stableSlot(entry, base, this.deps.getAssignment?.(entry.id, 'text'), stable)
+    const visionLanes = base.filter(lane => this.deps.visionOf?.(lane.provider, lane.model) === true)
+    const vision = visionLanes.length === 0
+      ? null
+      : this.stableSlot(entry, visionLanes, this.deps.getAssignment?.(entry.id, 'vision'), stable)
+    if (text === null && vision === null) return null
+    return {
+      key: entry.id,
+      kind: 'merged',
+      text,
+      vision,
+      computedAt: Date.now(),
+      reason: 'plan',
+    }
+  }
+
+  /** Build the single assignment for one combo row. */
+  comboAssignment(entry, snapshot) {
+    const isRoundRobin = entry.strategy === 'round-robin'
+    const raw = comboChain(entry, snapshot.catalog)
+    const ordered = isRoundRobin ? raw : this.orderByCooldown(raw)
+    const existing = this.deps.getAssignment?.(entry.id, 'text')
+    const stable = snapshot.settings?.allocation?.stablePrimary !== false
+    const text = isRoundRobin
+      ? this.orderedSlot(entry, ordered)
+      : this.stableSlot(entry, ordered, existing, stable)
+    if (text === null) return null
+    return {
+      key: entry.id,
+      kind: 'combo',
+      text,
+      vision: null,
+      computedAt: Date.now(),
+      reason: 'plan',
+    }
+  }
+
+  /**
+   * Background planner entry point.
+   *
+   * Returns a `Map<modelId, Assignment>`; the scheduler stores it atomically.
+   * It is intentionally synchronous and side-effect-light: the only mutation is
+   * the rotation cursor that `orderMergedLanes`/`comboChain` already own.
+   */
+  planAssignments(snapshot) {
+    const plans = new Map()
+    for (const entry of Array.isArray(snapshot?.catalog) ? snapshot.catalog : []) {
+      try {
+        if (isMergedEntry(entry)) {
+          const assignment = this.mergedAssignment(entry, snapshot?.settings)
+          if (assignment !== null) plans.set(entry.id, assignment)
+        } else if (isComboEntry(entry)) {
+          const assignment = this.comboAssignment(entry, snapshot)
+          if (assignment !== null) plans.set(entry.id, assignment)
+        }
+      } catch (error) {
+        this.deps.warn?.(`our-free-model: cannot plan assignment for ${entry?.id ?? '?'} (${String(error?.message ?? error)})`)
+      }
+    }
+    return plans
+  }
+
+  /**
+   * A pre-commit candidate failure is the only thing that replaces the primary.
+   * Request-level failures (bad parameters, context overflow) would reproduce
+   * on the backup; aborts are the user's choice; post-commit failures are
+   * handled by the caller's normal ending.
+   */
+  maybePromote(entryId, laneId, result) {
+    if (result?.advance !== true) return
+    const verdict = result.verdict
+    if (verdict === null || verdict === undefined) return
+    if (verdict.kind === 'aborted') return
+    if (verdict.scope === 'request') return
+    this.deps.promoteAssignment?.(entryId, laneId, verdict, 'failure')
+  }
+
+  /**
    * One turn for an absorbed channel model — delegated, not spoken here.
    *
    * A channel model's endpoint, credential and wire belong to the provider that
@@ -847,6 +1149,36 @@ export class FreeModelAdapter {
   async * runChannel(options, entry) {
     const settings = (this.deps.state().settings) ?? {}
     const started = Date.now()
+    /**
+     * Per-request timing breakdown (2026-12-07).
+     *
+     * The only timings we had came from the usage ledger, which aggregates per
+     * day — that made it impossible to tell "the model is slow" from "the plugin
+     * waited". These four marks separate the phases a single call goes through:
+     *
+     *   resolve → prepareCall returns (catalog lookup + kernel resolve + credential pick)
+     *   first   → first delta of any kind (connection + upstream queue + prefill)
+     *   body    → first answer-bearing delta (thinking time, when the model reasons)
+     *   total   → stream closed
+     *
+     * One line per call, at warn level because the desktop logger drops info.
+     */
+    const marks = { resolve: 0, first: 0, body: 0 }
+    let sawFirst = false
+    let sawBody = false
+    const markOf = () => ({
+      resolve: marks.resolve,
+      first: marks.first,
+      body: marks.body,
+      total: Date.now() - started,
+    })
+    const emitTiming = (ok, note) => {
+      const m = markOf()
+      this.deps.log?.(
+        `our-free-model: timing ${entry.id} resolve=${m.resolve}ms first=${m.first}ms`
+        + ` body=${m.body}ms total=${m.total}ms ok=${ok}${note ? ` ${note}` : ''}`,
+      )
+    }
     const target = parseChannelModelId(entry.id)
     const fail = (message, code) => ({
       type: 'finish',
@@ -885,8 +1217,11 @@ export class FreeModelAdapter {
         temperature: options.temperature,
         stop: options.stop,
       })
+      marks.resolve = Date.now() - started
     } catch (error) {
       const message = String(error?.message ?? error)
+      marks.resolve = Date.now() - started
+      emitTiming(false, `resolve-failed ${message.slice(0, 120)}`)
       this.deps.recordTurn?.({ at: started, model: entry.id, ok: false, recovered: false, attempts: 0, origin: 'harness', message })
       yield fail(`channel ${target.provider} could not resolve "${target.model}": ${message}`, CODE.server)
       return { advance: false, verdict: null, ok: false, failure: { message } }
@@ -952,10 +1287,28 @@ export class FreeModelAdapter {
     let lastFailure = null
     try {
       for await (const chunk of handle.stream(forwarded)) {
+        if (!sawFirst && (chunk?.type === 'text-delta' || chunk?.type === 'reasoning-delta' || chunk?.type === 'tool-call-delta')) {
+          sawFirst = true
+          marks.first = Date.now() - started
+        }
+        if (!sawBody && (chunk?.type === 'text-delta' || chunk?.type === 'tool-call-delta')) {
+          const carries = chunk?.type === 'tool-call-delta'
+            || (typeof chunk.text === 'string' && chunk.text.trim() !== '')
+          if (carries) {
+            sawBody = true
+            marks.body = Date.now() - started
+          }
+        }
         if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text.trim() !== '') committed = true
         if (chunk?.type === 'tool-call-delta') committed = true
         if (chunk?.type === 'finish') {
-          if (chunk.reason?.kind === 'stop') ok = true
+          /**
+           * A tool-call turn ends with `kind: 'tool-calls'`, not `'stop'`.
+           * Only `error` is a failure; treating `tool-calls` as failure made
+           * every tool-using turn report `ok=false` (2026-12-07, the timing
+           * lines were unreadable because of it).
+           */
+          if (chunk.reason?.kind === 'stop' || chunk.reason?.kind === 'tool-calls') ok = true
           else if (chunk.reason?.kind === 'error') {
             failed = true
             lastFailure = {
@@ -969,6 +1322,7 @@ export class FreeModelAdapter {
     } catch (error) {
       const message = String(error?.message ?? error)
       const aborted = options.signal?.aborted === true
+      emitTiming(false, `stream-error ${message.slice(0, 120)}`)
       this.deps.recordTurn?.({ at: started, model: entry.id, ok: false, recovered: false, attempts: 1, origin: 'harness', message })
       // Before any answer-bearing delta this is still an invisible candidate
       // fault, so a chain may move on; afterwards the caller already saw output.
@@ -982,6 +1336,7 @@ export class FreeModelAdapter {
     const failureMessage = lastFailure?.message ?? ''
     this.deps.recordTurn?.({ at: started, model: entry.id, ok: !failed && ok, recovered: false, attempts: 1, origin: 'harness',
       message: failureMessage })
+    emitTiming(!failed && ok, failureMessage ? `failure ${failureMessage.slice(0, 120)}` : '')
     /**
      * ★ 失败要走与 runSingle **同一套**分类（2026-11-11 审查修正，此前 verdict
      * 恒 null）。两条成员路径现在共享一个失败词汇表：
