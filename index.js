@@ -45,6 +45,11 @@ import { saverConfig } from './src/token-saver/index.js'
 import { CAVEMAN_LEVELS, PONYTAIL_LEVELS } from './src/token-saver/prompts.js'
 import { OPTIMIZATIONS } from './src/local-optimize.js'
 import { createModelRuntime, createRuntimeStores } from './src/core/runtime.js'
+import { resolveChannelStatePath } from './src/core/account-expiry.js'
+import {
+  TRANSFER_ERROR, TransferError, buildTransferBundle, decryptBundle, encryptBundle,
+  planTransferImport, readChannelState, sameSecret, transferFileName, writeChannelAccounts,
+} from './src/core/channel-transfer.js'
 // 渠道行的身份前缀（`channel:<provider>`）。路由成员候选只认它们 ——
 // 本机免费车道（`free`）、Kilo（`kilo`）、链路（`combo`）都不属于渠道模型。
 
@@ -870,7 +875,17 @@ let channelRosterReadAt = 0
    * instead of showing nothing.
    */
   let channelPack = { state: 'pending', error: '' }
+  /**
+   * 渠道凭据服务（导入导出用）。
+   *
+   * 只能从 `ctx.inject(['credentials', ...])` 的回调里拿到：`credentials` 是
+   * 异步就绪的服务，apply 时刻读 `ctx.get('credentials')` 会是 undefined。
+   * 所以这里存成闭包变量，导入导出处理器在**请求发生时**才取它 —— 那时服务
+   * 早已就绪（否则渠道包也挂不上，页面根本没有账号可导）。
+   */
+  let channelCredentials = null
   ctx.inject(['credentials', 'commands', 'llm'], scoped => {
+    channelCredentials = scoped.credentials
     let stopped = false
     scoped.effect(() => () => { stopped = true }, 'our-free-model: channel pack')
     // Dynamic import: the pack's own imports (the kernel's llm and credential
@@ -967,6 +982,18 @@ let channelRosterReadAt = 0
   const api = createApiRoutes({
     settings, stats, availability, catalog: () => modelRuntime.catalog, state, dataDir,
     hotReload: reloadFromDisk,
+    /**
+     * 渠道账号导入导出（2026-12-07）。凭据服务用闭包取 —— 它晚于 apply 就绪。
+     * `refresh` 在导入成功后跑一遍，让新账号当场出现在选择器里。
+     */
+    channelTransfer: {
+      statePath: typeof dataDir === 'string' ? resolveChannelStatePath(path.dirname(dataDir)) : undefined,
+      credentials: () => channelCredentials,
+      refresh: async () => {
+        await modelRuntime.refreshChannelCatalog?.()
+        await syncAggregateCatalog?.()
+      },
+    },
     onSettingsChanged: () => syncWatcher(),
     // 自选分组改的是 membership（哪条路由挂哪些模型），而路由集合就是
     // `Object.keys(membership)` —— 必须重算目录再 replace，否则新分组要等
@@ -1563,6 +1590,25 @@ function imageResolver(ctx, logger) {
  * this fence these routes would answer callers the app itself would refuse.
  */
 
+/**
+ * 解析前端传来的「配置文件内容」。
+ *
+ * 前端读文件后发的是**文本**，不是对象：直接发对象会让 `readJson` 与文件内容
+ * 的 JSON 解析缠在一起，错误信息也分不清是「请求体坏了」还是「文件坏了」。
+ * 这里解析失败一律返回 `undefined`，交给 `decryptBundle` 报「不是本插件导出的
+ * 配置文件」—— 对用户来说那句更准确。
+ */
+function safeJsonParse(value) {
+  if (value === null || value === undefined) return undefined
+  if (typeof value === 'object') return value
+  if (typeof value !== 'string') return undefined
+  try {
+    return JSON.parse(value)
+  } catch {
+    return undefined
+  }
+}
+
 export function createApiRoutes(deps) {
   return async function handler(req, res) {
     const send = (status, payload) => {
@@ -1598,6 +1644,133 @@ export function createApiRoutes(deps) {
           ? resolveChannelLedgerPath(path.dirname(deps.dataDir))
           : undefined
         return send(200, mergeChannelStats(payload, ledgerPath === undefined ? undefined : readChannelUsage(ledgerPath), { includeCacheRead: true }))
+      }
+      // ── 渠道账号导入导出（2026-12-07）──────────────────────────────────────
+      /**
+       * 三条路由共用同一套解析：导出组包、预览、落盘。预览与落盘只差最后一步，
+       * 这样「会写什么」与「写了什么」永远是同一份计算，不会各写一套逻辑走偏。
+       *
+       * ⚠️ 口令只在本函数的局部变量里存在：不写日志、不进错误消息、不落盘。
+       */
+      if (method === 'POST' && (routePath === '/channel-export'
+        || routePath === '/channel-import/preview'
+        || routePath === '/channel-import')) {
+        const transfer = deps.channelTransfer
+        const statePath = transfer?.statePath
+        const body = await readJson(req)
+        const passphrase = typeof body?.passphrase === 'string' ? body.passphrase : ''
+        const fail = (status, message) => send(status, { error: message })
+        const transferMessage = error => (error instanceof TransferError
+          ? error.message
+          : `渠道配置处理失败：${String(error?.message ?? error)}`)
+
+        if (passphrase === '') return fail(400, '口令不能为空')
+        if (typeof statePath !== 'string' || statePath === '') {
+          return fail(503, '该运行环境没有渠道状态目录，无法迁移账号')
+        }
+
+        if (routePath === '/channel-export') {
+          // 两次输入一致性在这里再校一遍：界面校验挡不住直接调 API 的调用方。
+          if (body?.confirmPassphrase !== undefined && !sameSecret(passphrase, body.confirmPassphrase)) {
+            return fail(400, '两次输入的口令不一致')
+          }
+          let channelState
+          try {
+            channelState = readChannelState(statePath)
+          } catch (error) {
+            return fail(500, transferMessage(error))
+          }
+          const service = transfer.credentials?.() ?? null
+          /** @type {Record<string, string>} */
+          const credentials = {}
+          const missing = []
+          for (const account of channelState.accounts) {
+            const ref = typeof account?.credentialRef === 'string' ? account.credentialRef : ''
+            if (ref === '' || service === null) { missing.push(account?.id); continue }
+            try {
+              const resolved = await service.resolve(ref)
+              const value = resolved?.value
+              if (typeof value === 'string' && value !== '') credentials[ref] = value
+              else missing.push(account?.id)
+            } catch {
+              missing.push(account?.id)
+            }
+          }
+          const bundle = buildTransferBundle({ accounts: channelState.accounts, credentials })
+          const envelope = encryptBundle(bundle, passphrase)
+          return send(200, {
+            file: JSON.stringify(envelope, null, 2),
+            filename: transferFileName(),
+            accounts: bundle.accounts.length,
+            credentials: Object.keys(bundle.credentials).length,
+            missing: missing.length,
+            credentialsAvailable: service !== null,
+          })
+        }
+
+        // 预览与落盘：先解密、再比对，比对结果两边完全一致。
+        let bundle
+        try {
+          bundle = decryptBundle(safeJsonParse(body?.envelope), passphrase)
+        } catch (error) {
+          const status = error instanceof TransferError && error.code === TRANSFER_ERROR.BAD_FILE ? 400 : 403
+          return fail(status, transferMessage(error))
+        }
+        let currentState
+        try {
+          currentState = readChannelState(statePath)
+        } catch (error) {
+          return fail(500, transferMessage(error))
+        }
+        const plan = planTransferImport({ bundle, currentAccounts: currentState.accounts })
+        const summary = {
+          accounts: { added: plan.accounts.added.length, updated: plan.accounts.updated.length },
+          credentials: {
+            available: plan.credentials.refs.length,
+            missing: plan.credentials.missing.length,
+            /**
+             * 本机有没有凭据服务。没有的话包里带的凭据一条都写不进去 ——
+             * 预览必须说清这件事，否则用户以为「导入完就登好了」，回头发现
+             * 每个号都要重登（headless / 精简组合才会出现）。
+             */
+            serviceAvailable: (deps.channelTransfer?.credentials?.() ?? null) !== null,
+          },
+          providers: plan.providers,
+          exportedAt: bundle.exportedAt ?? null,
+        }
+        if (routePath === '/channel-import/preview') return send(200, { preview: summary })
+        if (body?.confirm !== true) return fail(400, '需要确认后才写入')
+
+        // 先落账号、再写凭据：账号表写失败时凭据一条都不写（避免出现
+        // 「有凭据、没账号」的孤儿，那种状态在界面上无处可查）。
+        try {
+          writeChannelAccounts(statePath, plan.nextAccounts)
+        } catch (error) {
+          return fail(500, transferMessage(error))
+        }
+        const service = transfer.credentials?.() ?? null
+        const written = []
+        const failed = []
+        if (service !== null) {
+          for (const ref of plan.credentials.refs) {
+            try {
+              await service.set(ref, bundle.credentials[ref])
+              written.push(ref)
+            } catch {
+              failed.push(ref)
+            }
+          }
+        }
+        try {
+          await transfer.refresh?.()
+        } catch (error) {
+          deps.logger?.warn?.(`our-free-model: 导入后重建目录失败 (${String(error?.message ?? error)})`)
+        }
+        return send(200, {
+          applied: true,
+          ...summary,
+          credentials: { ...summary.credentials, written: written.length, failed: failed.length },
+        })
       }
       if (method === 'GET' && routePath === '/outlet') {
         return send(200, await deps.outletStatus())
