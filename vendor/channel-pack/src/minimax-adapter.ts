@@ -255,9 +255,11 @@ export class MinimaxAdapter extends LlmAdapter {
    * 而 `listModels` 内部会 `await this.loadModels()` 落缓存。
    * 与 `raccoon-adapter.ts:229-232` 逐字同构。
    */
-  listAllModels(): readonly { id: string; name: string }[] {
+  listAllModels(): readonly { id: string; name: string; inputModalities: readonly ('text' | 'image')[] }[] {
+    // `inputModalities` 随行带出：「按模型合并」的名册以本方法为数据源，漏了它
+    // 合并行把渠道模型全判成纯文本，图片在附件准入就被拒（2026-12-04 报障）。
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? minimaxFallbackEntries(this.product)
-    return source.map((model) => ({ id: model.id, name: model.name }))
+    return source.map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model) }))
   }
 
   /**

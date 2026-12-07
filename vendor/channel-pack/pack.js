@@ -31384,6 +31384,42 @@ function suppressAutoSettingsPage(ctx) {
 
 // vendor/channel-pack/src/channel-pack-store.ts
 var CHANNEL_PACK_NS = "channel-pack";
+var DEFAULT_ANTI_BAN = {
+  minIntervalMs: 3e3,
+  jitter: 0.5,
+  dailyLimit: 100,
+  randomRotation: true,
+  riskBackoffMs: 5 * 60 * 1e3
+};
+function sanitizeAntiBan(raw) {
+  const out = {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+  const value = raw[ACCOUNT_STRATEGY_GLOBAL_KEY];
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return out;
+  const clampInt = (n, lo, hi) => {
+    const v = typeof n === "number" ? n : Number(n);
+    if (!Number.isFinite(v)) return void 0;
+    return Math.min(hi, Math.max(lo, Math.trunc(v)));
+  };
+  const clampNum = (n, lo, hi) => {
+    const v = typeof n === "number" ? n : Number(n);
+    if (!Number.isFinite(v)) return void 0;
+    return Math.min(hi, Math.max(lo, v));
+  };
+  const cfg = {};
+  const minIntervalMs = clampInt(value.minIntervalMs, 0, 10 * 60 * 1e3);
+  if (minIntervalMs !== void 0) cfg.minIntervalMs = minIntervalMs;
+  const jitter = clampNum(value.jitter, 0, 0.9);
+  if (jitter !== void 0) cfg.jitter = jitter;
+  const dailyLimit = clampInt(value.dailyLimit, 0, 1e4);
+  if (dailyLimit !== void 0) cfg.dailyLimit = dailyLimit;
+  const randomRotation = value.randomRotation;
+  if (randomRotation === true || randomRotation === false) cfg.randomRotation = randomRotation;
+  const riskBackoffMs = clampInt(value.riskBackoffMs, 0, 24 * 60 * 60 * 1e3);
+  if (riskBackoffMs !== void 0) cfg.riskBackoffMs = riskBackoffMs;
+  out[ACCOUNT_STRATEGY_GLOBAL_KEY] = cfg;
+  return out;
+}
 var DEFAULT_ACCOUNT_STICKY_LIMIT = 10;
 var channelPackSchema = Schema.object({
   accounts: Schema.array(Schema.any()).default([]),
@@ -31392,7 +31428,8 @@ var channelPackSchema = Schema.object({
   gatewayEnabled: Schema.boolean().default(true),
   providerOrder: Schema.array(Schema.string()).default([]),
   accountStrategy: Schema.dict(Schema.any()).default({}),
-  accountStickyLimit: Schema.dict(Schema.any()).default({})
+  accountStickyLimit: Schema.dict(Schema.any()).default({}),
+  antiBan: Schema.dict(Schema.any()).default({})
 });
 function sanitizeGatewayEnabled(raw) {
   return raw !== false;
@@ -31489,7 +31526,10 @@ var SettingsStore = class {
       providerOrder: sanitizeProviderOrder(value.providerOrder),
       // ★ 与 FileStore.load 同因（白名单重建，漏了就静默丢）；见那里的详细说明。
       accountStrategy: sanitizeAccountStrategy(value.accountStrategy),
-      accountStickyLimit: sanitizeAccountSticky(value.accountStickyLimit)
+      accountStickyLimit: sanitizeAccountSticky(value.accountStickyLimit),
+      // ★ 同上：settings 后端也是白名单重建，漏了 antiBan 就「拨了开关当场有效、
+      //   重启回默认」—— 与 accountStrategy 同款的静默丢字段坑。
+      antiBan: sanitizeAntiBan(value.antiBan)
     };
   }
   async save(state) {
@@ -31513,7 +31553,10 @@ var SettingsStore = class {
        * 就会「换台机器/换版本后行为不一样」，这类差异极难排查。
        */
       accountStrategy: state.accountStrategy ?? {},
-      accountStickyLimit: state.accountStickyLimit ?? {}
+      accountStickyLimit: state.accountStickyLimit ?? {},
+      // ★ 同上：settings 后端的 save 也是白名单，漏了 antiBan 会让防封设置
+      //   「当场生效、重启回默认」（与账号轮询同款的静默丢字段坑）。
+      antiBan: state.antiBan ?? {}
     });
   }
 };
@@ -31631,7 +31674,10 @@ var FileStore = class {
          * 这个对象是**白名单重建**，不是透传 —— 漏一个就静默丢一个。
          */
         accountStrategy: sanitizeAccountStrategy(value.accountStrategy),
-        accountStickyLimit: sanitizeAccountSticky(value.accountStickyLimit)
+        accountStickyLimit: sanitizeAccountSticky(value.accountStickyLimit),
+        // ★ 防封节奏（2026-11-19）：与上面两个键同款白名单坑 —— load 漏了它
+        //   就是「设置页改了、重启全回默认」。sanitize 里脏值逐字段回落默认。
+        antiBan: sanitizeAntiBan(value.antiBan)
       };
     } catch (error) {
       this.logger?.warn(`[channel-pack] \u8BFB\u53D6 ${this.path} \u5931\u8D25\uFF0C\u672C\u6B21\u4EE5\u7A7A\u5217\u8868\u542F\u52A8: ${String(error)}`);
@@ -31788,6 +31834,12 @@ var EMPTY_MODEL_SET = /* @__PURE__ */ new Set();
 var RATE_LIMIT_KEEP_MS = 7 * 24 * 60 * 60 * 1e3;
 var RISK_FIRST_COOLDOWN_MS = 30 * 60 * 1e3;
 var RISK_REPEAT_COOLDOWN_MS = 24 * 60 * 60 * 1e3;
+var AntiBanClock = {
+  dayKey(now) {
+    const d = new Date(now + 8 * 60 * 60 * 1e3);
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+  }
+};
 function availableModelsForChannel(accounts, models, excludedModelId, now = Date.now()) {
   const usable = [];
   for (const model of models) {
@@ -31880,6 +31932,11 @@ var AccountPool = class _AccountPool {
    */
   accountStickyCache = {};
   /**
+   * 「防封节奏」配置（2026-11-19）。全局一项；缺键逐字段回落
+   * {@link DEFAULT_ANTI_BAN}。
+   */
+  antiBanCache = {};
+  /**
    * 轮询游标（按 provider，**内存态**）。
    *
    * 为什么不像路由链路那样只存内存：这里也一样 —— 重启丢失游标的代价只是
@@ -31935,6 +31992,7 @@ var AccountPool = class _AccountPool {
       this.providerOrderCache = state.providerOrder ?? [];
       this.accountStrategyCache = sanitizeAccountStrategy(state.accountStrategy);
       this.accountStickyCache = sanitizeAccountSticky(state.accountStickyLimit);
+      this.antiBanCache = sanitizeAntiBan(state.antiBan);
     }
     this.loadLocks(state);
   }
@@ -32015,7 +32073,9 @@ var AccountPool = class _AccountPool {
         gatewayEnabled: this.gatewayEnabledCache,
         providerOrder: this.providerOrderCache,
         accountStrategy: this.accountStrategyCache,
-        accountStickyLimit: this.accountStickyCache
+        accountStickyLimit: this.accountStickyCache,
+        // 防封节奏与策略同源同快照；分两次快照会让同一份文档里的字段互相矛盾。
+        antiBan: this.antiBanCache
       });
       if (typeof this.store.mtimeMs === "function") {
         this.loadedMtimeMs = this.store.mtimeMs();
@@ -32150,6 +32210,68 @@ var AccountPool = class _AccountPool {
     await this.queueStoreSave();
     return this.accountStrategy();
   }
+  /**
+   * 「防封节奏」配置的**有效值**（2026-11-19）。
+   *
+   * 每个字段独立回落默认：用户只设过 `minIntervalMs` 时，其余字段仍走
+   * {@link DEFAULT_ANTI_BAN} —— 而不是「设过一个键就把其余键当成 0/关」。
+   * 这与 `sanitizeAntiBan` 的逐字段口径一致。
+   */
+  antiBanValue() {
+    this.ensureLoaded();
+    const cfg = this.antiBanCache[ACCOUNT_STRATEGY_GLOBAL_KEY] ?? {};
+    return {
+      minIntervalMs: cfg.minIntervalMs ?? DEFAULT_ANTI_BAN.minIntervalMs,
+      jitter: cfg.jitter ?? DEFAULT_ANTI_BAN.jitter,
+      dailyLimit: cfg.dailyLimit ?? DEFAULT_ANTI_BAN.dailyLimit,
+      randomRotation: cfg.randomRotation ?? DEFAULT_ANTI_BAN.randomRotation,
+      riskBackoffMs: cfg.riskBackoffMs ?? DEFAULT_ANTI_BAN.riskBackoffMs
+    };
+  }
+  /** 读取防封节奏（供渠道接入页「防封节奏」区渲染）。 */
+  antiBan() {
+    return this.antiBanValue();
+  }
+  /**
+   * 设置防封节奏（部分更新：只带上的字段被覆盖，未带字段保留原值）。
+   *
+   * ⚠️ 与 setAccountStrategy 不同，这里**必须传完整对象**才能表达「恢复默认」：
+   * UI 侧把整份 Required<AntiBanConfig> 发上来，本方法原样夹紧落盘。
+   */
+  async setAntiBan(patch) {
+    this.ensureLoaded();
+    const current = this.antiBanValue();
+    const merged = {
+      minIntervalMs: patch.minIntervalMs ?? current.minIntervalMs,
+      jitter: patch.jitter ?? current.jitter,
+      dailyLimit: patch.dailyLimit ?? current.dailyLimit,
+      randomRotation: patch.randomRotation ?? current.randomRotation,
+      riskBackoffMs: patch.riskBackoffMs ?? current.riskBackoffMs
+    };
+    merged.minIntervalMs = Math.min(10 * 60 * 1e3, Math.max(0, Math.trunc(merged.minIntervalMs)));
+    merged.jitter = Math.min(0.9, Math.max(0, merged.jitter));
+    merged.dailyLimit = Math.min(1e4, Math.max(0, Math.trunc(merged.dailyLimit)));
+    merged.riskBackoffMs = Math.min(24 * 60 * 60 * 1e3, Math.max(0, Math.trunc(merged.riskBackoffMs)));
+    this.antiBanCache = { ...this.antiBanCache, [ACCOUNT_STRATEGY_GLOBAL_KEY]: merged };
+    await this.queueStoreSave();
+    return this.antiBanValue();
+  }
+  /**
+   * **A：账号级请求间隔（pacing）**（2026-11-19）。
+   *
+   * 内存态：账号 id → 最近一次被选中交给调用方的时刻。重启归零无害 ——
+   * 冷启动后第一次请求天然「间隔足够久」，落盘反而让每次选号多一次写盘。
+   *
+   * ⚠️ 只在 `getAvailableAccount` **成功返回**时记时刻：候选被跳过（凭据坏）
+   * 或返回 null 都不该记账。
+   */
+  lastUseByAccount = /* @__PURE__ */ new Map();
+  /**
+   * **D：渠道级风控退避**（2026-11-19）。provider → 退避截止时刻（毫秒）。
+   * 内存态，理由同上：重启后风控计数重新从「首次」起步，与
+   * `recordAccountRisk` 的阶梯语义自洽。
+   */
+  providerBackoffUntil = /* @__PURE__ */ new Map();
   /**
    * 写入供应商自定义显示顺序并落盘。
    *
@@ -32789,9 +32911,18 @@ var AccountPool = class _AccountPool {
     const carried = cursor.accountId !== void 0 && cursor.accountId !== headId ? 0 : cursor.used;
     if ((options.advance ?? true) !== false) {
       const used = carried + 1;
+      if (used >= sticky) {
+        const others = candidates.filter((_, i) => i !== index);
+        const nextIndex = this.antiBanValue().randomRotation && others.length > 0 ? candidates.indexOf(others[Math.floor(Math.random() * others.length)]) : (index + 1) % candidates.length;
+        this.accountRotation.set(
+          provider,
+          { index: nextIndex, used: 0, accountId: _AccountPool.accountIdOf(candidates[nextIndex]) }
+        );
+        return [...candidates.slice(nextIndex), ...candidates.slice(0, nextIndex)];
+      }
       this.accountRotation.set(
         provider,
-        used >= sticky ? { index: (index + 1) % candidates.length, used: 0, accountId: _AccountPool.accountIdOf(candidates[(index + 1) % candidates.length]) } : { index, used, accountId: headId }
+        { index, used, accountId: headId }
       );
     }
     return [...candidates.slice(index), ...candidates.slice(0, index)];
@@ -32817,6 +32948,35 @@ var AccountPool = class _AccountPool {
       advance: excludeAccountIds === void 0
     });
     candidates.splice(0, candidates.length, ...rotated);
+    const antiBan = this.antiBanValue();
+    if (roundRobin && candidates.length > 1) {
+      const nowMs = Date.now();
+      const backoffUntil = this.providerBackoffUntil.get(provider) ?? 0;
+      const minInterval = backoffUntil > nowMs ? Math.max(1e3, antiBan.minIntervalMs * 2) : antiBan.minIntervalMs;
+      const jitter = antiBan.jitter;
+      const readyAt = (lastUse, jitterRoll) => lastUse === void 0 ? 0 : lastUse + minInterval * (1 + jitter * jitterRoll);
+      const todayKey = AntiBanClock.dayKey(nowMs);
+      const scoreOf = (entry) => {
+        let score = 0;
+        const usage = entry.dailyUsage;
+        if (antiBan.dailyLimit > 0 && usage !== void 0 && usage.date === todayKey && usage.count >= antiBan.dailyLimit) score |= 2;
+        const last = this.lastUseByAccount.get(entry.id);
+        if (minInterval > 0 && last !== void 0 && nowMs < readyAt(last, Math.random())) {
+          score |= 1;
+        }
+        return score;
+      };
+      if (candidates.some((entry) => scoreOf(entry) > 0)) {
+        const head = candidates.filter((entry) => scoreOf(entry) === 0);
+        const tail = candidates.filter((entry) => scoreOf(entry) > 0);
+        candidates.splice(0, candidates.length, ...head, ...tail);
+        if (head.length === 0) {
+          this.ctx.logger?.info?.(
+            `[channel-pack] ${provider} \u5168\u90E8\u5019\u9009\u90FD\u5728\u9632\u5C01\u7B49\u5F85\u4E2D\uFF08pacing/\u65E5\u9650\uFF09\uFF0C\u6309\u539F\u987A\u5E8F\u964D\u7EA7\u4EA4\u4ED8`
+          );
+        }
+      }
+    }
     const failures = [];
     for (const entry of candidates) {
       let resolved;
@@ -32837,6 +32997,9 @@ var AccountPool = class _AccountPool {
             `[channel-pack] ${failures.length} \u4E2A ${provider} \u8D26\u53F7\u4E0D\u53EF\u7528\uFF0C\u5DF2\u8DF3\u8FC7\uFF1A${failures.join("; ")}`
           );
         }
+        if (this.accountStrategyValue() === "round-robin") {
+          this.lastUseByAccount.set(entry.id, Date.now());
+        }
         return { entry, credential };
       } catch (error) {
         failures.push(`${entry.id}: \u51ED\u636E JSON \u635F\u574F (${String(error)})`);
@@ -32849,6 +33012,36 @@ var AccountPool = class _AccountPool {
       );
     }
     return null;
+  }
+  /**
+   * **B：记账一次账号用量**（防封节奏，2026-11-19）。
+   *
+   * 由 `llm-register-compat` 的**流式成功路径**调用（与 clearAnomalyOnSuccess
+   * 同点接线）：只有真的产出内容的请求才消耗当日配额；失败/重试不计。
+   *
+   * 写盘频率：每成功请求一次全量 state 写。state.json 本就很小（几十个账号），
+   * 且 pacing 已把成功 QPS 压到秒级 —— 可接受。`dailyLimit=0`（关闭日限）时
+   * 直接跳过，不产生任何写盘。
+   */
+  async recordAccountUse(accountId, now = Date.now()) {
+    const { dailyLimit } = this.antiBanValue();
+    if (dailyLimit <= 0) return;
+    if (accountId.length === 0 || !Number.isFinite(now)) return;
+    const accounts = this.readAccounts();
+    const idx = accounts.findIndex((a) => a.id === accountId);
+    if (idx === -1) return;
+    const entry = accounts[idx];
+    const today = AntiBanClock.dayKey(now);
+    const usage = entry.dailyUsage;
+    const count2 = usage !== void 0 && usage.date === today ? usage.count + 1 : 1;
+    const next = [...accounts];
+    next[idx] = { ...entry, dailyUsage: { date: today, count: count2 } };
+    await this.writeAccounts(next);
+    if (count2 === dailyLimit) {
+      this.ctx.logger?.info?.(
+        `[channel-pack] \u8D26\u53F7 ${accountId} \u5DF2\u8FBE\u6BCF\u65E5\u7528\u91CF\u4E0A\u9650\uFF08${dailyLimit} \u6B21\uFF09\uFF0C\u4ECA\u65E5\u6392\u5C3E`
+      );
+    }
   }
   /**
    * 更新某账号某模型的重置时间。
@@ -32978,6 +33171,13 @@ var AccountPool = class _AccountPool {
     this.ctx.logger?.info?.(
       `[channel-pack] \u5DF2\u8BB0\u5F55\u8D26\u53F7\u98CE\u63A7: ${accountId} ${escalating ? "\u91CD\u590D\u547D\u4E2D\uFF0C\u51B7\u5374\u5347\u7EA7" : "\u9996\u6B21\u547D\u4E2D"}\u81F3 ${new Date(resetAtMs).toISOString()}`
     );
+    const backoffMs = this.antiBanValue().riskBackoffMs;
+    if (backoffMs > 0) {
+      const provider = next[idx].provider;
+      const until = now + (escalating ? backoffMs * 6 : backoffMs);
+      const prev = this.providerBackoffUntil.get(provider) ?? 0;
+      if (until > prev) this.providerBackoffUntil.set(provider, until);
+    }
   }
   /**
    * 记录一次「领取验证被阻断」（上游要验证，但我们这侧产不出 param）。
@@ -36142,6 +36342,10 @@ async function* recordStreamInScope(openStream, meta) {
       void anomalyPool.clearAnomalyOnSuccess(accountId, meta.modelId).catch(() => {
       });
     }
+    if (failure === void 0 && ttftMs > 0 && accountId.length > 0 && anomalyPool?.recordAccountUse !== void 0) {
+      void anomalyPool.recordAccountUse(accountId).catch(() => {
+      });
+    }
   }
 }
 function registerAdapterIdempotent(llm, providers, adapter, warn) {
@@ -36731,6 +36935,9 @@ function isNoBenefitChannelError(errorCode, message2) {
   if (errorCode === CODEARTS_NO_BENEFIT_CHANNEL_ERROR_CODE) return true;
   return NO_BENEFIT_CHANNEL_TEXT.test(message2);
 }
+function codeartsSupportsImage(modelId) {
+  return /(?:^|[-_/])vl(?:$|[-_/])|qwen3-vl|kimi-k2\.6-vl/i.test(modelId);
+}
 var DEFAULT_MODELS = [
   "GLM-5.2",
   "GLM-5.1",
@@ -37194,8 +37401,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
     const source = this.catalogSource();
     return source.map((m) => ({
       id: m.id,
-      name: m.rate !== void 0 && m.rate !== 1 ? `${m.name} \xB7 x${m.rate}` : m.name
+      name: m.rate !== void 0 && m.rate !== 1 ? `${m.name} \xB7 x${m.rate}` : m.name,
+      ...codeartsSupportsImage(m.id) ? { inputModalities: ["text", "image"] } : {}
     }));
+  }
+  /** 该 CodeArts 模型是否接受图片输入（目录层只读判断，见 `codeartsSupportsImage`）。 */
+  supportsImage(model) {
+    return codeartsSupportsImage(model);
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -39238,7 +39450,7 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
    */
   listAllModels() {
     const source = this.catalogSource();
-    return source.map((model) => ({ id: model.id, name: displayNameFor(model, source) }));
+    return source.map((model) => ({ id: model.id, name: displayNameFor(model, source), inputModalities: this.inputModalitiesFor(model.id) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -41453,7 +41665,7 @@ var QoderAdapter = class extends LlmAdapter3 {
     return refreshed;
   }
   listAllModels() {
-    return this.modelSource().map((model) => ({ id: model.id, name: qoderDisplayName(model) }));
+    return this.modelSource().map((model) => ({ id: model.id, name: qoderDisplayName(model), inputModalities: this.inputModalitiesFor(model.id) }));
   }
   /**
    * 单个 id 的**友好展示名**（找不到返回 undefined）。
@@ -43242,7 +43454,7 @@ var TraeAdapter = class extends LlmAdapter4 {
   listAllModels() {
     const remote = restoreModelCatalog(this.product.id, this.remoteModels);
     const source = remote === void 0 ? this.staticFallbackModels() : remote.filter((model) => isTraeModelCallable(model) && model.isHidden !== true);
-    return source.map((model) => ({ id: model.id, name: traeDisplayName(model) }));
+    return source.map((model) => ({ id: model.id, name: traeDisplayName(model), inputModalities: this.inputModalitiesFor(model.id) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -44682,7 +44894,7 @@ var ClineAdapter = class extends LlmAdapter5 {
   listAllModels() {
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? this.fallbackCatalog();
     if (this.remoteModels === void 0) void this.ensureRemoteModels();
-    return source.map((model) => ({ id: model.id, name: clineDisplayName(model), isFree: model.isFree }));
+    return source.map((model) => ({ id: model.id, name: clineDisplayName(model), isFree: model.isFree, inputModalities: this.inputModalitiesFor(model.id) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -45550,7 +45762,7 @@ var CommandCodeAdapter = class extends LlmAdapter6 {
   /** 「显示列表」用的完整目录（不套用户黑名单）；缺了它卡片模型数显示「—」。 */
   listAllModels() {
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? fallbackRows(this.product);
-    return source.map((model) => ({ id: model.id, name: model.name }));
+    return source.map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model.id) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -46362,7 +46574,7 @@ var AutoClawAdapter = class extends LlmAdapter8 {
   }
   listAllModels() {
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? this.product.fallbackModels;
-    return source.map((model) => ({ id: model.id, name: autoClawDisplayName(model) }));
+    return source.map((model) => ({ id: model.id, name: autoClawDisplayName(model), inputModalities: ["text"] }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -46750,7 +46962,7 @@ var LoomyAdapter = class extends LlmAdapter9 {
   /** 完整目录（**不套黑名单**），带最终展示名。设置页需要它渲染被关闭的模型。 */
   listAllModels() {
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? this.product.fallbackModels.map(fallbackToRemote);
-    return source.map((model) => ({ id: model.id, name: model.name }));
+    return source.map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -47281,7 +47493,7 @@ var RaccoonAdapter = class extends LlmAdapter10 {
    */
   listAllModels() {
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? this.product.fallbackModels.map(fallbackToRemote2);
-    return source.map((model) => ({ id: model.id, name: model.name }));
+    return source.map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -57308,7 +57520,8 @@ var ZcodeAdapter = class extends LlmAdapter11 {
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? this.product.fallbackModels.map(fallbackToRemote3);
     return source.map((model) => ({
       id: model.id,
-      name: zcodeDisplayName(model, this.remainingFor(model.id))
+      name: zcodeDisplayName(model, this.remainingFor(model.id)),
+      inputModalities: this.inputModalitiesFor(model)
     }));
   }
   /**
@@ -62302,7 +62515,7 @@ var AntigravityAdapter = class extends LlmAdapter12 {
    * `:2125 all.map` 抛 `TypeError: all is not iterable`）。
    */
   listAllModels() {
-    return this.currentModels().map((model) => ({ id: model.id, name: model.name }));
+    return this.currentModels().map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -70193,7 +70406,7 @@ var MinimaxAdapter = class extends LlmAdapter13 {
    */
   listAllModels() {
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? minimaxFallbackEntries(this.product);
-    return source.map((model) => ({ id: model.id, name: model.name }));
+    return source.map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -71720,7 +71933,8 @@ var OpencodeAdapter = class extends LlmAdapter14 {
   listAllModels() {
     const cached3 = [...catalogCache.values()].at(-1);
     const source = cached3 !== void 0 ? cached3.entries : OPENCODE_FALLBACK_MODELS;
-    return source.map((m) => ({ id: m.id, name: m.name, isFree: m.isFree }));
+    const capabilities = getOpencodeCapabilitiesSync();
+    return source.map((m) => ({ id: m.id, name: m.name, isFree: m.isFree, inputModalities: inputModalitiesOf(capabilities, m.id) }));
   }
   /**
    * 单个 id 的友好展示名（供 `model.list` 补回被关闭/已失效的模型用）。
@@ -73400,7 +73614,11 @@ function apply(ctx, config = {}) {
       } catch {
         continue;
       }
-      const models = rows.filter((row) => typeof row?.id === "string" && row.id !== "" && !disabled.has(row.id)).map((row) => ({ id: row.id, name: row.name }));
+      const models = rows.filter((row) => typeof row?.id === "string" && row.id !== "" && !disabled.has(row.id)).map((row) => ({
+        id: row.id,
+        name: row.name,
+        ...row.inputModalities === void 0 ? {} : { inputModalities: row.inputModalities }
+      }));
       if (models.length > 0) providers.push({ provider, models });
     }
     return { providers };

@@ -260,9 +260,11 @@ export class LoomyAdapter extends LlmAdapter {
   }
 
   /** 完整目录（**不套黑名单**），带最终展示名。设置页需要它渲染被关闭的模型。 */
-  listAllModels(): readonly { id: string; name: string }[] {
+  listAllModels(): readonly { id: string; name: string; inputModalities: readonly ('text' | 'image')[] }[] {
+    // `inputModalities` 随行带出：「按模型合并」的名册以本方法为数据源，漏了它
+    // 合并行把渠道模型全判成纯文本，图片在附件准入就被拒（2026-12-04 报障）。
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? this.product.fallbackModels.map(fallbackToRemote)
-    return source.map((model) => ({ id: model.id, name: model.name }))
+    return source.map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model) }))
   }
 
   /**

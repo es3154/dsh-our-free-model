@@ -830,16 +830,19 @@ export class TraeAdapter extends LlmAdapter {
    * 每个 id 的**真实展示名（含倍率）**，再自行回填 `disabled` 状态。
    * 对话框模型选择器读的仍是 `listModels`（已过滤），可见性行为不变。
    */
-  listAllModels(): readonly { id: string; name: string }[] {
+  listAllModels(): readonly { id: string; name: string; inputModalities: readonly ('text' | 'image')[] }[] {
     // 过滤逻辑与 `listModels` 的第一、二层一致（usage / config_switch /
     // is_invisible_to_user 已在解析器里剔除；这里再挡 isHidden 与 is_custom_model），
     // **唯一区别是不套用户黑名单**。
     // 远端内存目录 → 落盘快照 → 编译期兜底表（用户 2026-10-27：快照优先于兜底）。
+    // ⚠️ 行里带上 `inputModalities`：「按模型合并」的名册（channelPackRoster）以
+    // 本方法为数据源，漏了它合并行会把所有渠道模型都判成纯文本，DSH 在附件
+    // 准入阶段就拒掉图片（2026-12-04 用户报障「多模态模型没开启图片识别」）。
     const remote = restoreModelCatalog<TraeRemoteModel>(this.product.id, this.remoteModels)
     const source = remote === undefined
       ? this.staticFallbackModels()
       : remote.filter((model) => isTraeModelCallable(model) && model.isHidden !== true)
-    return source.map((model) => ({ id: model.id, name: traeDisplayName(model) }))
+    return source.map((model) => ({ id: model.id, name: traeDisplayName(model), inputModalities: this.inputModalitiesFor(model.id) }))
   }
 
   /**

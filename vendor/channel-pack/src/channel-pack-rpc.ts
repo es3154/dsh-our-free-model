@@ -602,7 +602,8 @@ export function registerChannelPackRpc(
  * 只声明用到的方法（结构化类型），避免让本模块依赖五个具体适配器类。
  */
 export interface ModelCatalogSource {
-  listAllModels(): readonly { id: string; name: string; isFree?: boolean }[]
+  /** `inputModalities` 可选：「按模型合并」的名册据此判 `vision`（2026-12-04 报障修复）。 */
+  listAllModels(): readonly { id: string; name: string; isFree?: boolean; inputModalities?: readonly ('text' | 'image')[] }[]
   /**
    * 单个 id 的友好展示名（可选）。用于「补回被关闭 / 已失效的模型」——
    * 那些 id 不在当前目录里，没有它就只能拿裸 id 当名字，界面会出现

@@ -862,10 +862,12 @@ export class QoderAdapter extends LlmAdapter {
     return refreshed
   }
 
-  listAllModels(): readonly { id: string; name: string }[] {
+  listAllModels(): readonly { id: string; name: string; inputModalities: readonly ('text' | 'image')[] }[] {
     // ⚠️ 同步方法：只能读**已缓存**的远端目录；未预热时退回兜底表。
     // 倍率以远端为准（见 `entryFor` 的对比表），故异步入口应先 `warmCatalog()`。
-    return this.modelSource().map((model) => ({ id: model.id, name: qoderDisplayName(model) }))
+    // ⚠️ 行里带上 `inputModalities`：「按模型合并」的名册以本方法为数据源，漏了它
+    // 合并行把渠道模型全判成纯文本，图片在附件准入就被拒（2026-12-04 用户报障）。
+    return this.modelSource().map((model) => ({ id: model.id, name: qoderDisplayName(model), inputModalities: this.inputModalitiesFor(model.id) }))
   }
 
   /**

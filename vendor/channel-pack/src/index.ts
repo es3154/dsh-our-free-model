@@ -2568,7 +2568,7 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
       return adapter
     }
   }
-  const modelAdapters: Record<string, { listAllModels(): readonly { id: string; name: string }[] }> = {
+  const modelAdapters: Record<string, { listAllModels(): readonly { id: string; name: string; inputModalities?: readonly ('text' | 'image')[] }[] }> = {
     // `codearts` 是 registerCodeArtsLlm 返回的**适配器实例**（与 CodeArtsAuth
     // 服务实例 `service` 不同名，故这里可以简写）。
     codearts: pruned(CODEARTS_PROVIDER, codearts),
@@ -2641,7 +2641,7 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
        */
       if (!(await providerCatalogVisible(pool, provider))) continue
       const disabled = pool.disabledModelsFor(provider)
-      let rows: readonly { id: string; name: string }[] = []
+      let rows: readonly { id: string; name: string; inputModalities?: readonly ('text' | 'image')[] }[] = []
       try {
         rows = adapter.listAllModels()
       } catch {
@@ -2650,7 +2650,17 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
       }
       const models = rows
         .filter(row => typeof row?.id === 'string' && row.id !== '' && !disabled.has(row.id))
-        .map(row => ({ id: row.id, name: row.name }))
+        /**
+         * ⚠️ `inputModalities` 必须随行带出（2026-12-04 用户报障「多模态模型没开启
+         * 图片识别」）：合并层的目录行据此判 `vision`，漏了它所有渠道模型都被判成
+         * 纯文本，DSH 在附件准入阶段就把图片拒掉。旧适配器（无该字段）保持 undefined
+         * —— 合并层按「未知 = 纯文本」处理，与 `listModels` 的保守口径一致。
+         */
+        .map(row => ({
+          id: row.id,
+          name: row.name,
+          ...(row.inputModalities === undefined ? {} : { inputModalities: row.inputModalities }),
+        }))
       if (models.length > 0) providers.push({ provider, models })
     }
     return { providers }

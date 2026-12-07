@@ -175,9 +175,11 @@ export class CommandCodeAdapter extends LlmAdapter {
   }
 
   /** 「显示列表」用的完整目录（不套用户黑名单）；缺了它卡片模型数显示「—」。 */
-  listAllModels(): readonly { id: string; name: string }[] {
+  listAllModels(): readonly { id: string; name: string; inputModalities: readonly ('text' | 'image')[] }[] {
+    // `inputModalities` 随行带出：「按模型合并」的名册以本方法为数据源，漏了它
+    // 合并行把渠道模型全判成纯文本（2026-12-04 用户报障「多模态模型没开启图片识别」）。
     const source = restoreModelCatalog(this.product.id, this.remoteModels) ?? fallbackRows(this.product)
-    return source.map((model) => ({ id: model.id, name: model.name }))
+    return source.map((model) => ({ id: model.id, name: model.name, inputModalities: this.inputModalitiesFor(model.id) }))
   }
 
   /**

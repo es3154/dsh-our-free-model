@@ -170,6 +170,25 @@ export const SETTINGS_INITIAL = {
    */
   merge: { enabled: true, stickyTurns: 1 },
   /**
+   * 预分配（2026-12-07）：后台先算好每个模型的「主用 + 备用」渠道，请求
+   * 路径只读，不再每次调用排序/轮转。`enabled:false` 退回旧的每调用排序。
+   *
+   * 三个周期分工不同：
+   * - `refreshSeconds`：**快巡检**，只看主力还能不能用，不看就重排，默认 60s；
+   * - `replanSeconds`：**真重排**，重建整张排班表，默认 300s；
+   * - `healthRefreshSeconds`：账号健康扫描，默认 300s（最贵的一步）。
+   * 目录/渠道/设置变化、主力失效、调用失败都会立即触发重排，不必等周期。
+   */
+  allocation: {
+    enabled: true,
+    refreshSeconds: 60,
+    replanSeconds: 300,
+    healthRefreshSeconds: 300,
+    stablePrimary: true,
+    rotateOnRefresh: false,
+    emergencyFallback: true,
+  },
+  /**
    * 用户自选的模型分组 —— 也就是「一个新的 provider」（用户 2026-11-18：默认
    * 那一组太杂乱，想自己挑模型组成一条干净的分组）。
    *

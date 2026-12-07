@@ -1055,9 +1055,12 @@ export class BuddyAdapter extends LlmAdapter {
    * 而非 `listed`。用过滤后的集合会让「关掉其中一个同名模型」改变另一个的
    * 变体标记，名字随开关跳变。
    */
-  listAllModels(): readonly { id: string; name: string }[] {
+  listAllModels(): readonly { id: string; name: string; inputModalities: readonly ('text' | 'image')[] }[] {
     const source = this.catalogSource()
-    return source.map((model) => ({ id: model.id, name: displayNameFor(model, source) }))
+    // ⚠️ 行里带上 `inputModalities`：「按模型合并」的名册（channelPackRoster）以
+    // 本方法为数据源，漏了它合并行把渠道模型全判成纯文本，图片在附件准入就被
+    // 拒（2026-12-04 用户报障「多模态模型没开启图片识别」）。
+    return source.map((model) => ({ id: model.id, name: displayNameFor(model, source), inputModalities: this.inputModalitiesFor(model.id) }))
   }
 
   /**
