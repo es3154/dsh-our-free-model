@@ -85,6 +85,12 @@ const suites = [
   // 守卫：路由候选必须按需重读渠道名册，且不得订阅 llm/adapters-updated
   //（11-04 那次递归把 CPU 打满、桌面端起不来）。
   ['adapter-event-loop-guard', 'adapter-event-loop-guard-test.mjs', []],
+  // 渠道账号迁移（2026-12-07）：加解密往返、口令/格式错分开报、合并只碰白名单
+  // 字段（本机 dailyUsage 与多余账号必须保留）、同一个包导入两次幂等。
+  ['channel-transfer', 'channel-transfer-test.mjs', []],
+  // 路由层：导出两次口令校验、预览不写盘、没 confirm 不落盘、往返幂等、
+  // 只搬账号（本机 dailyUsage 与其余设置一个不丢）。
+  ['channel-transfer-api', 'channel-transfer-api-test.mjs', []],
   ['codearts-context-remote', 'codearts-context-remote-test.mjs', []],
   ['account-rotation', 'account-rotation-test.mjs', []],
   // 到期账号下线（2026-12-07）：不能续期 + 已过期才算死；能续期的过期只说明

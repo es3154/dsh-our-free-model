@@ -305,6 +305,23 @@ window.__ModuleLoader__.load({
          */
         'chan.strategy.sub': '同一渠道内的多个账号轮流使用，每个账号连续 10 次后切换 · 与「路由」的渠道轮询无关 · 本机设置',
         'chan.strategy.switch': '开启账号轮询（每号连续 10 次）',
+        'chan.transfer.export': '导出账号',
+        'chan.transfer.import': '导入账号',
+        'chan.transfer.export.title': '导出渠道账号',
+        'chan.transfer.import.title': '导入渠道账号',
+        'chan.transfer.pass': '口令',
+        'chan.transfer.pass.again': '再输一遍',
+        'chan.transfer.pass.hint': '口令只用来加密这个文件，插件不保存它。忘了就无法解开这个文件。',
+        'chan.transfer.export.warn': '这个文件里是全部渠道账号的登录凭据，等同于钥匙串 —— 不要发给别人，也不要放在网盘。',
+        'chan.transfer.import.file': '选择配置文件（.ofmkey）',
+        'chan.transfer.import.preview': '将要写入：新增 {added} 个账号、更新 {updated} 个；凭据 {creds} 条；涉及 {providers}。',
+        'chan.transfer.import.missing': '其中 {count} 个账号在文件里没有凭据，导入后需要重新登录。',
+        'chan.transfer.import.nocreds': '当前环境没有凭据服务，本次导入不会带凭据。',
+        'chan.transfer.confirm': '确认导入',
+        'chan.transfer.cancel': '取消',
+        'chan.transfer.busy': '处理中…',
+        'chan.transfer.done.export': '已导出 {accounts} 个账号、{creds} 条凭据。',
+        'chan.transfer.done.import': '导入完成：新增 {added} 个、更新 {updated} 个。',
         'chan.claim.none': '今天没有可领取的积分。',
         'chan.model.free': '免费额度',
         'chan.model.dead': '已下架',
@@ -845,6 +862,23 @@ window.__ModuleLoader__.load({
         'chan.claim.result': 'Claimed for {count} account(s), {credit} credits in total.',
         'chan.strategy.sub': 'Rotate between accounts inside one channel, 10 requests per account · unrelated to route rotation between channels · per device',
         'chan.strategy.switch': 'Enable account rotation (10 per account)',
+        'chan.transfer.export': 'Export accounts',
+        'chan.transfer.import': 'Import accounts',
+        'chan.transfer.export.title': 'Export channel accounts',
+        'chan.transfer.import.title': 'Import channel accounts',
+        'chan.transfer.pass': 'Passphrase',
+        'chan.transfer.pass.again': 'Repeat passphrase',
+        'chan.transfer.pass.hint': 'The passphrase only encrypts this file — the plugin never stores it. Lose it and the file cannot be opened.',
+        'chan.transfer.export.warn': 'This file holds the sign-in credentials of every channel account. Treat it like a key ring: do not share it, do not leave it in cloud storage.',
+        'chan.transfer.import.file': 'Choose a config file (.ofmkey)',
+        'chan.transfer.import.preview': 'Will write: {added} new account(s), {updated} updated; {creds} credential(s); providers: {providers}.',
+        'chan.transfer.import.missing': '{count} account(s) carry no credential in this file and will need a fresh sign-in.',
+        'chan.transfer.import.nocreds': 'This host has no credential service, so no credentials will be imported.',
+        'chan.transfer.confirm': 'Import',
+        'chan.transfer.cancel': 'Cancel',
+        'chan.transfer.busy': 'Working…',
+        'chan.transfer.done.export': 'Exported {accounts} account(s) and {creds} credential(s).',
+        'chan.transfer.done.import': 'Import finished: {added} new, {updated} updated.',
         'chan.claim.none': 'Nothing to claim today.',
         'chan.model.free': 'Free quota',
         'chan.model.dead': 'Retired',
@@ -1183,6 +1217,14 @@ window.__ModuleLoader__.load({
    对齐改用统一的行内盒高（见 .ofm_row 的 min-height）。
    ⚠️ 本段位于模板字符串内：注释里**不能出现反引号**，否则会提前截断字符串。 */
 .ofm_autostrategy{display:inline-flex;align-items:center;gap:6px;min-width:0}
+/* 账号导入导出：贴在轮询开关右侧，不抢行高。 */
+.ofm_transferbar{display:inline-flex;align-items:center;gap:6px;margin-left:auto;min-width:0}
+.ofm_transferbar .ofm_btn{white-space:nowrap}
+/* 出口文件等同于钥匙串：这句用警示色，别让人顺手截图发出去。 */
+.ofm_warnline{color:var(--dsw-alias-state-warning-primary,#b45309)}
+/* 导入导出完成后的一次性提示：贴在页面底部，5 秒后自清。 */
+.ofm_transfernotice{margin-top:10px}
+.ofm_btn.small{font-size:11.5px;padding:3px 9px}
 .ofm_pagehead .ofm_pills{margin-left:auto}
 .ofm_pills{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
 .ofm_pill{display:inline-flex;align-items:center;gap:6px;min-height:20px;padding:0 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 78%,transparent);box-shadow:inset 0 1px 0 rgb(255 255 255 / 4%);font-size:11.5px;color:var(--dsw-alias-label-secondary);white-space:nowrap;transition:border-color .16s ease,color .16s ease}
@@ -4351,6 +4393,170 @@ window.__ModuleLoader__.load({
       return h(Fragment, null, card, modal)
     }
 
+    /**
+     * 渠道账号导入导出（2026-12-07 用户需求）。
+     *
+     * ## 为什么是「账号 + 凭据」而不是整个渠道配置
+     *
+     * 用户划定的范围：只搬能登录的账号，模型开关、渠道排序、轮询策略一概不动。
+     * 所以这里既不发 `settings` 的 PATCH，也不碰 `account.setStrategy` ——
+     * 三条后端路由（/channel-export、/channel-import/preview、/channel-import）
+     * 只读写 `state.json` 的 accounts 与 credentials。
+     *
+     * ## 为什么导入分两步
+     *
+     * 导入是覆盖性操作。先在服务端算一遍「会新增几个、更新几个、缺几条凭据」，
+     * 用户看过再决定写不写。预览与落盘走同一份比对逻辑，不会两处不一致。
+     *
+     * ⚠️ 口令只在组件内存里过一遍：不写 localStorage、不进 URL、不留日志。
+     */
+    function ChannelTransferDialog(props) {
+      const { t, mode, onClose, onDone } = props
+      const [pass, setPass] = useState('')
+      const [again, setAgain] = useState('')
+      const [fileText, setFileText] = useState('')
+      const [fileName, setFileName] = useState('')
+      const [preview, setPreview] = useState(null)
+      const [envelope, setEnvelope] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+
+      const isExport = mode === 'export'
+
+      const doExport = async () => {
+        setError('')
+        if (pass === '') { setError(t('chan.transfer.pass') + '…'); return }
+        if (pass !== again) { setError(t('chan.transfer.pass.again')); return }
+        setBusy(true)
+        try {
+          const value = await post('/channel-export', { passphrase: pass, confirmPassphrase: again }, RPC_TIMEOUT.write)
+          // Blob + a.download：文件不经过后端，口令也就没有理由在服务端多留一秒。
+          const blob = new Blob([value.file], { type: 'application/json' })
+          const url = URL.createObjectURL(blob)
+          const link = document.createElement('a')
+          link.href = url
+          link.download = value.filename
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          setTimeout(() => URL.revokeObjectURL(url), 4000)
+          /**
+           * 成功即关闭（2026-12-07 用户实测反馈：「确定后弹窗没有关闭」）。
+           *
+           * 结论放在页面那行提示里，不留在弹窗里：导出已经把文件交出去了，
+           * 弹窗留着只会挡住下面的渠道卡片；而导入成功后用户要看的正是卡片上
+           * 的账号数有没有变。
+           */
+          onDone?.(t('chan.transfer.done.export')
+            .replace('{accounts}', String(value.accounts ?? 0))
+            .replace('{creds}', String(value.credentials ?? 0)))
+          onClose?.()
+        } catch (next) {
+          setError(String(next?.message ?? next))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const doPreview = async () => {
+        setError('')
+        if (fileText === '') { setError(t('chan.transfer.import.file')); return }
+        if (pass === '') { setError(t('chan.transfer.pass') + '…'); return }
+        setBusy(true)
+        try {
+          const value = await post('/channel-import/preview', { envelope: fileText, passphrase: pass }, RPC_TIMEOUT.write)
+          setPreview(value?.preview ?? null)
+          setEnvelope(fileText)
+        } catch (next) {
+          setPreview(null)
+          setError(String(next?.message ?? next))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const doImport = async () => {
+        setError('')
+        setBusy(true)
+        try {
+          const value = await post('/channel-import', { envelope, passphrase: pass, confirm: true }, RPC_TIMEOUT.write)
+          // 同 doExport：结论交给页面那行提示，弹窗立即关闭 —— 用户接下来要看
+          // 的是渠道卡片上的账号数，而不是盯着一个已经完成的操作。
+          onDone?.(t('chan.transfer.done.import')
+            .replace('{added}', String(value?.accounts?.added ?? 0))
+            .replace('{updated}', String(value?.accounts?.updated ?? 0)))
+          onClose?.()
+        } catch (next) {
+          setError(String(next?.message ?? next))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const pickFile = event => {
+        const file = event?.target?.files?.[0]
+        if (file === undefined) return
+        setFileName(file.name)
+        setPreview(null)
+        setError('')
+        const reader = new FileReader()
+        reader.onload = () => setFileText(typeof reader.result === 'string' ? reader.result : '')
+        reader.onerror = () => setError(t('chan.transfer.import.file'))
+        reader.readAsText(file)
+      }
+
+      const previewLine = preview === null ? null : t('chan.transfer.import.preview')
+        .replace('{added}', String(preview.accounts?.added ?? 0))
+        .replace('{updated}', String(preview.accounts?.updated ?? 0))
+        .replace('{creds}', String(preview.credentials?.available ?? 0))
+        .replace('{providers}', (preview.providers ?? []).join('、') || '—')
+
+      return h('div', { className: 'ofm_scrim', onClick: event => { if (event.target === event.currentTarget) onClose() } },
+        h('div', { className: 'ofm_modal', role: 'dialog', 'aria-modal': 'true',
+          'aria-label': isExport ? t('chan.transfer.export.title') : t('chan.transfer.import.title') },
+          h('div', { className: 'ofm_modalhead' }, isExport ? t('chan.transfer.export.title') : t('chan.transfer.import.title')),
+          h('div', { className: 'ofm_modalbody' },
+            isExport ? h('p', { className: 'ofm_note ofm_warnline' }, t('chan.transfer.export.warn')) : null,
+            !isExport ? h('div', { className: 'ofm_field' },
+              h('label', null, t('chan.transfer.import.file')),
+              h('input', {
+                className: 'ofm_input', type: 'file', accept: '.ofmkey,application/json',
+                onChange: pickFile, disabled: busy,
+              }),
+              fileName === '' ? null : h('div', { className: 'ofm_note' }, fileName)) : null,
+            h('div', { className: 'ofm_field' },
+              h('label', null, t('chan.transfer.pass')),
+              h('input', {
+                className: 'ofm_input', type: 'password', value: pass, autoComplete: 'new-password',
+                disabled: busy, onChange: event => setPass(event.target.value),
+              })),
+            isExport ? h('div', { className: 'ofm_field' },
+              h('label', null, t('chan.transfer.pass.again')),
+              h('input', {
+                className: 'ofm_input', type: 'password', value: again, autoComplete: 'new-password',
+                disabled: busy, onChange: event => setAgain(event.target.value),
+              })) : null,
+            h('p', { className: 'ofm_note' }, t('chan.transfer.pass.hint')),
+            previewLine === null ? null : h('p', { className: 'ofm_note' }, previewLine),
+            preview !== null && preview.credentials?.serviceAvailable === false
+              ? h('p', { className: 'ofm_note ofm_warnline' }, t('chan.transfer.import.nocreds')) : null,
+            preview !== null && (preview.credentials?.missing ?? 0) > 0
+              ? h('p', { className: 'ofm_note ofm_warnline' }, t('chan.transfer.import.missing')
+                .replace('{count}', String(preview.credentials.missing))) : null,
+            error === '' ? null : h('div', { className: 'ofm_callout ofm_error' }, error)),
+          h('div', { className: 'ofm_modalfoot' },
+            h('button', { type: 'button', className: 'ofm_btn ghost', onClick: onClose, disabled: busy },
+              t('chan.transfer.cancel')),
+            isExport
+              ? h('button', { type: 'button', className: 'ofm_btn primary', onClick: () => void doExport(), disabled: busy },
+                busy ? t('chan.transfer.busy') : t('chan.transfer.export'))
+              : preview === null
+                ? h('button', { type: 'button', className: 'ofm_btn primary', onClick: () => void doPreview(), disabled: busy },
+                  busy ? t('chan.transfer.busy') : t('chan.transfer.import'))
+                : h('button', { type: 'button', className: 'ofm_btn primary', onClick: () => void doImport(), disabled: busy },
+                  busy ? t('chan.transfer.busy') : t('chan.transfer.confirm')))))
+    }
+
     function ChannelsPage(props) {
       const { t, ctx, summary } = props
       const { available, rpc } = useChannelRpc(ctx)
@@ -4372,6 +4578,34 @@ window.__ModuleLoader__.load({
        * combo 自己管；这里轮的是**同一渠道内部的多个账号**。
        */
       const [strategy, setStrategy] = useState(undefined)
+      /**
+       * 导入导出弹窗：`null` = 关闭，`'export'` / `'import'` = 当前模式。
+       *
+       * 弹窗挂在页面根部（与登录弹窗同一层），而不是塞进顶部那行 —— 那一行
+       * 是 `ofm_autostrategy` 的 inline-flex，放按钮会把开关挤变形。
+       */
+      const [transferMode, setTransferMode] = useState(null)
+      /**
+       * 导入导出的结果提示 + 4 秒自动清除。
+       *
+       * 与 `ChannelCard` 的成功提示同一口径（那边是 `noticeTimer`）：成功类
+       * 文案必须自己消失，否则会一直挂着，看起来像还没做完。
+       */
+      const [transferNotice, setTransferNotice] = useState('')
+      const transferNoticeTimer = useRef(null)
+      const showTransferNotice = useCallback(message => {
+        setTransferNotice(typeof message === 'string' ? message : '')
+        if (transferNoticeTimer.current) clearTimeout(transferNoticeTimer.current)
+        if (typeof message === 'string' && message !== '') {
+          transferNoticeTimer.current = setTimeout(() => {
+            setTransferNotice('')
+            transferNoticeTimer.current = null
+          }, 5000)
+        }
+      }, [])
+      useEffect(() => () => {
+        if (transferNoticeTimer.current) clearTimeout(transferNoticeTimer.current)
+      }, [])
       const loadStrategy = useCallback(async () => {
         if (!available) return
         try { setStrategy(await rpc('account.getStrategy', {})) } catch { setStrategy(undefined) }
@@ -4582,6 +4816,21 @@ window.__ModuleLoader__.load({
                     strategy.strategy === 'round-robin' ? 'sequential' : 'round-robin',
                   ),
                 }))
+              : null,
+            /*
+             * ★ 账号导入导出（2026-12-07 用户需求）—— 与轮询开关同一行，
+             * 靠右对齐。只在有 RPC 时出现：这两个按钮做的事全在后端。
+             */
+            available
+              ? h('div', { className: 'ofm_transferbar' },
+                h('button', {
+                  type: 'button', className: 'ofm_btn ghost small',
+                  onClick: () => setTransferMode('export'),
+                }, t('chan.transfer.export')),
+                h('button', {
+                  type: 'button', className: 'ofm_btn ghost small',
+                  onClick: () => setTransferMode('import'),
+                }, t('chan.transfer.import')))
               : null)),
         failed ? h('div', { className: 'ofm_callout ofm_error' },
           h('div', null, t('chan.pack.failed').replace('{reason}', pack.error ?? ''), h('div', { className: 'ofm_note' }, t('chan.pack.hint')))) : null,
@@ -4626,7 +4875,29 @@ window.__ModuleLoader__.load({
             channelName: id => CHANNEL_PROVIDERS.find(row => row.id === id)?.name ?? id,
             t,
           })),
-        error !== '' && !failed ? h('p', { className: 'ofm_note' }, `${t('chan.error').replace('{reason}', error)}`) : null)
+        error !== '' && !failed ? h('p', { className: 'ofm_note' }, `${t('chan.error').replace('{reason}', error)}`) : null,
+        /**
+         * 导入导出的**结果提示**（2026-12-07 用户实测：「确定后弹窗没有关闭」）。
+         *
+         * 结论放在页面上而不是弹窗里：弹窗一完成就关，用户接下来要看的是渠道
+         * 卡片上的账号数有没有变。4 秒后自动消失，与其它成功提示同一口径
+         *（见 ChannelCard 的 noticeTimer），不会长期占版面。
+         */
+        transferNotice === '' ? null : h('div', { className: 'ofm_callout ofm_transfernotice' }, transferNotice),
+        /**
+         * 导入导出弹窗。挂在这里而不是顶部那行：`.ofm_scrim` 是 fixed 覆盖层，
+         * 挂在 inline-flex 容器里会和开关抢行高，也会被父容器的 overflow 裁掉。
+         */
+        transferMode === null ? null : h(ChannelTransferDialog, {
+          t,
+          mode: transferMode,
+          onClose: () => setTransferMode(null),
+          // 成功回调：刷新账号状态 + 把结论写到页面提示上。
+          onDone: message => {
+            void loadStrategy()
+            showTransferNotice(message)
+          },
+        }))
     }
 
     /**
