@@ -1718,7 +1718,12 @@ export function createApiRoutes(deps) {
         }
         let currentState
         try {
-          currentState = readChannelState(statePath)
+          /**
+           * `allowMissing`：全新机器上渠道包还没建过 `state.json`（没有账号就
+           * 不落盘），而导入正是给这种机器灌第一批账号的操作 —— 当成错误拒绝
+           * 会让功能在全新机器上永远用不了（2026-12-08 真实报障）。
+           */
+          currentState = readChannelState(statePath, { allowMissing: true })
         } catch (error) {
           return fail(500, transferMessage(error))
         }

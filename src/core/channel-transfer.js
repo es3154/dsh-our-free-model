@@ -27,7 +27,8 @@
  */
 
 import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes, timingSafeEqual } from 'node:crypto'
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 
 /** 信封的格式标识：出现在文件里，也用于拒绝不相干的 JSON。 */
 export const TRANSFER_FORMAT = 'dsh-our-free-model/channel-credentials'
@@ -261,15 +262,30 @@ export function planTransferImport({ bundle, currentAccounts }) {
 }
 
 /**
- * 读 state.json 的完整内容。读不到就抛 —— 导出时「空包」比「错包」更糟。
+ * 读 state.json 的完整内容。
+ *
+ * ## 缺文件必须分两种场合对待（2026-12-08 真实报障）
+ *
+ * 用户在一台**从没登录过任何渠道**的机器上导入，报
+ * 「读不到渠道状态文件（ENOENT …）」。原因是渠道包在没有任何账号时根本不会
+ * 创建 `state.json`（`FileStore.load()` 走 `bootstrapFromCredentialRefs()`，
+ * 找不到就返回 undefined，不落盘）。而导入恰恰是**给这种机器灌第一批账号**
+ * 的操作 —— 把「文件不存在」当成错误拒绝，等于这个功能在全新机器上永远用不了。
+ *
+ * 所以：
+ * - 导出（`allowMissing` 不传）：仍然抛错。导出时「空包」比「报错」更糟，
+ *   用户会以为账号导出去了，其实拿到了一个空壳。
+ * - 导入（`allowMissing: true`）：返回一份空骨架，后面的合并与写入照常进行。
  *
  * @param {string} file
+ * @param {{allowMissing?: boolean}} [options]
  */
-export function readChannelState(file) {
+export function readChannelState(file, options = {}) {
   let text
   try {
     text = readFileSync(file, 'utf8')
   } catch (error) {
+    if (options.allowMissing === true && error?.code === 'ENOENT') return emptyState()
     throw new TransferError(TRANSFER_ERROR.BAD_FILE, `读不到渠道状态文件（${String(error?.message ?? error)}）`)
   }
   let parsed
@@ -285,17 +301,33 @@ export function readChannelState(file) {
 }
 
 /**
+ * 全新机器上的空骨架。
+ *
+ * 只带 `accounts` 一个键就够：写入时 `writeChannelAccounts` 会在这个骨架上
+ * 替换 `accounts` 再落盘，其余键由渠道包下次读取时按缺省值补齐（它的
+ * `FileStore.load()` 本来就把缺键当默认：黑名单空表、轮询 `sequential`、
+ * 防封走 `DEFAULT_ANTI_BAN`）—— 这正是「新装机器」该有的状态。
+ */
+function emptyState() {
+  return { accounts: [] }
+}
+
+/**
  * 只替换 `accounts`，其余键原样写回（黑名单、策略、防封、渠道排序都还在里面）。
  *
  * 先写临时文件再 rename：渠道包随时可能因为一次请求去读这个文件，
  * 半个文件的 JSON 会让它整份回退成空账号表。
  *
+ * 目录也在这里补建：全新机器上 `<home>/channel-pack/` 这个目录同样不存在
+ * （渠道包直到第一次写账号才建它），不建的话 rename 会以 ENOENT 失败。
+ *
  * @param {string} file
  * @param {Array<Record<string, unknown>>} accounts
  */
 export function writeChannelAccounts(file, accounts) {
-  const state = readChannelState(file)
+  const state = readChannelState(file, { allowMissing: true })
   state.accounts = accounts
+  mkdirSync(path.dirname(file), { recursive: true })
   const temp = `${file}.${process.pid}.transfer.tmp`
   writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 })
   renameSync(temp, file)

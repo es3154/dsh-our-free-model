@@ -12,7 +12,7 @@
  *   6. 没有凭据服务时导出标注 `credentialsAvailable: false`，不静默生成空壳。
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -220,6 +220,75 @@ let exportedFile
     envelope: JSON.stringify({ hello: 'world' }), passphrase: PASSPHRASE,
   })
   assert.equal(status, 400)
+}
+
+// ── 9. 全新机器：state.json 从不存在（真实报障场景） ────────────────────────
+{
+  /**
+   * 用户的原话：「读不到渠道状态文件（ENOENT …）导入到我的另一台电脑提示」。
+   *
+   * 那台机器从没登录过任何渠道，渠道包不会创建 state.json；导入正是给它
+   * 灌第一批账号的操作。这条用例走完整 HTTP 往返：先导出（用已有文件），
+   * 再把同一个包装进空目录。
+   */
+  const freshHome = mkdtempSync(path.join(tmpdir(), 'ofm-fresh-'))
+  const freshState = path.join(freshHome, 'channel-pack', 'state.json')
+  try {
+    // 导出侧仍用旧的种子文件（导出不允许缺文件）。
+    seed()
+    const creds = makeCredentials({ TRAE_A: 'trae-token', BUDDY_A: 'buddy-token' })
+    const exporter = makeHandler(creds)
+    const exported = await request(exporter, '/channel-export', {
+      passphrase: PASSPHRASE, confirmPassphrase: PASSPHRASE,
+    })
+    assert.equal(exported.status, 200)
+
+    // 目标机：文件与目录都不存在。
+    assert.equal(existsSync(freshState), false, 'sanity: the target machine has no state.json')
+    const importer = createApiRoutes({
+      channelTransfer: {
+        statePath: freshState,
+        credentials: () => creds,
+        refresh: async () => {},
+      },
+      logger: { warn() {} },
+    })
+
+    const preview = await request(importer, '/channel-import/preview', {
+      envelope: exported.result.file, passphrase: PASSPHRASE,
+    })
+    assert.equal(preview.status, 200, 'preview must work on a machine with no state.json')
+    assert.equal(preview.result.preview.accounts.added, 2, 'both accounts are new here')
+
+    const applied = await request(importer, '/channel-import', {
+      envelope: exported.result.file, passphrase: PASSPHRASE, confirm: true,
+    })
+    assert.equal(applied.status, 200, 'import must work on a machine with no state.json')
+    assert.equal(applied.result.applied, true)
+    assert.equal(applied.result.accounts.added, 2)
+    assert.equal(applied.result.credentials.written, 2)
+
+    const written = JSON.parse(readFileSync(freshState, 'utf8'))
+    assert.equal(written.accounts.length, 2, 'the first accounts land on the new machine')
+    assert.deepEqual(written.accounts.map(a => a.id).sort(), ['buddy-1', 'trae-1'])
+
+    // 导出侧仍然拒绝缺文件：空包比报错更糟。
+    const emptyHome = path.join(freshHome, 'empty')
+    const strict = createApiRoutes({
+      channelTransfer: {
+        statePath: path.join(emptyHome, 'channel-pack', 'state.json'),
+        credentials: () => creds,
+        refresh: async () => {},
+      },
+      logger: { warn() {} },
+    })
+    const refused = await request(strict, '/channel-export', {
+      passphrase: PASSPHRASE, confirmPassphrase: PASSPHRASE,
+    })
+    assert.equal(refused.status, 500, 'export still refuses an empty channel state')
+  } finally {
+    rmSync(freshHome, { recursive: true, force: true })
+  }
 }
 
 rmSync(dir, { recursive: true, force: true })

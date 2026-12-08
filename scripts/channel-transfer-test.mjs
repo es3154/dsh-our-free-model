@@ -8,7 +8,7 @@
  *   4. 同一个包导入两次，账号数不变（幂等）。
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -165,6 +165,23 @@ const SOURCE_CREDENTIALS = {
 
     // 读一个不存在的文件：抛 TransferError，不是 TypeError。
     assert.throws(() => readChannelState(path.join(dir, 'nope.json')), error => error instanceof TransferError)
+
+    /**
+     * 但导入路径必须放行缺文件（2026-12-08 真实报障：全新机器上导入报
+     * 「读不到渠道状态文件」）。渠道包在没有任何账号时**不会**创建 state.json，
+     * 而导入正是给这种机器灌第一批账号的操作。
+     */
+    const missing = path.join(dir, 'nope.json')
+    assert.deepEqual(readChannelState(missing, { allowMissing: true }), { accounts: [] },
+      'allowMissing returns an empty skeleton instead of throwing')
+
+    // 全新目录整条链路：目录不存在 → 建目录 → 落盘。
+    const fresh = path.join(dir, 'never-created', 'channel-pack', 'state.json')
+    writeChannelAccounts(fresh, [{ id: 'first', provider: 'trae' }])
+    const created = JSON.parse(readFileSync(fresh, 'utf8'))
+    assert.deepEqual(created.accounts, [{ id: 'first', provider: 'trae' }],
+      'a brand-new machine gets its first accounts written')
+    assert.equal(existsSync(path.dirname(fresh)), true, 'the channel-pack directory is created too')
     // 内容坏掉同样要抛，而不是返回空账号表。
     writeFileSync(file, '{ broken')
     assert.throws(() => readChannelState(file), error => error instanceof TransferError)
