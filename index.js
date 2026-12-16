@@ -98,9 +98,12 @@ export const version = readPackageVersion()
  * - `timer` (`ctx.interval`) — nothing. The background loops are plain unref'd
  *   timers (see `every`), because reading a mixin off an undeclared service
  *   throws rather than answering `undefined`.
- * - `connection`, `attachments` — one feature each: the fence falls back to its
- *   structural replica, image blocks to the text projection. Both are read with
- *   `ctx.get()`, which is the opportunistic lookup that answers `undefined`.
+ * - `connection` — the trust fence's host admission, read through a nested
+ *   `ctx.inject` fiber (it also declares `connection.authentication`, which
+ *   `admit` resolves against the reading context); while absent the fence
+ *   falls back to its structural replica.
+ * - `attachments` — image blocks fall back to the text projection; read with
+ *   `ctx.get()`, the opportunistic lookup that answers `undefined`.
  */
 export const inject = ['llm']
 
@@ -854,8 +857,24 @@ let channelRosterReadAt = 0
    * than the service, and its `admit` answers `undefined` — not a no-op function
    * — while the service is missing, which is what makes the fence fall through to
    * its own structural check instead of reading as "admitted".
+   *
+   * The service is read through a dedicated inject fiber, not `ctx.get`: cordis
+   * 4.2 wraps services in a traceable proxy that resolves the service's own
+   * accessor-bound fields against the *reading* context, and `admit` reads
+   * `connection.authentication` exactly that way. A bare `ctx.get('connection')`
+   * therefore made every `admit(req)` throw `cannot get property
+   * "connection.authentication" without inject` on dsh 0.3.0-rc.2 — the fence
+   * turned every request into `503 admission-error` and the settings page lost
+   * its backend. Declaring both services on a nested fiber gives `admit` a
+   * context that can resolve them; while `connection` is absent the fiber
+   * simply pends and the fence keeps its structural replica.
    */
-  const fenceConnection = connectionAdmissionView(() => optional('connection'))
+  let fenceSource
+  ctx.inject(['connection', 'connection.authentication'], scoped => {
+    fenceSource = scoped.connection
+    scoped.effect(() => () => { if (fenceSource === scoped.connection) fenceSource = undefined }, 'our-free-model: fence connection')
+  })
+  const fenceConnection = connectionAdmissionView(() => fenceSource)
   // ── the absorbed free-channel pack ──────────────────────────────────────────
   /**
    * The account channels — CodeArts (华为云), CodeBuddy / WorkBuddy (腾讯), LobsterAI

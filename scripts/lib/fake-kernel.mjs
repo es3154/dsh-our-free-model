@@ -141,7 +141,7 @@ export async function stubUpstream({ listing = [], answer = () => ({ body: chatF
  * @param {string[]} [options.mounted] - service names this composition provides
  * @param {(route: object) => void} [options.onRegister]
  */
-export function fakeContext({ inject, mounted = ['llm', 'webServer', 'timer', 'connection', 'attachments'], onRegister, profileContext } = {}) {
+export function fakeContext({ inject, mounted = ['llm', 'webServer', 'timer', 'connection', 'connection.authentication', 'attachments'], onRegister, profileContext } = {}) {
   const logs = []
   const captured = { adapters: [], routes: [], serverRoutes: [], registrations: [], events: [], configurable: null, discovery: null }
   const disposers = []
@@ -173,6 +173,10 @@ export function fakeContext({ inject, mounted = ['llm', 'webServer', 'timer', 'c
       host: '127.0.0.1',
     },
     connection: { admit: () => undefined },
+    // The real dsh-client-connection plugin provides both services as one unit:
+    // HostConnectionService resolves `connection.authentication` through cordis,
+    // so a fiber that injected `connection` can always read it too.
+    'connection.authentication': { providers: new Set() },
     attachments: { imageHostPath: () => undefined },
     timer: { interval: () => () => {} },
   }
@@ -232,6 +236,9 @@ export function fakeContext({ inject, mounted = ['llm', 'webServer', 'timer', 'c
     /** Let a service appear after load, the way `webServer` really does. */
     __mountService(name) {
       mountedSet.add(name)
+      // `connection` never appears alone in a real composition; its sibling
+      // service is published by the same fiber, so the fake mounts them together.
+      if (name === 'connection') mountedSet.add('connection.authentication')
       for (const [index, fiber] of [...waiting.entries()].reverse()) {
         if (![...fiber.names].every(dependency => mountedSet.has(dependency))) continue
         waiting.splice(index, 1)
